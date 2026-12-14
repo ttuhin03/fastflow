@@ -5,11 +5,13 @@ from pathlib import Path
 from kubernetes import client
 
 from app.executor.worker_runtime import (
+    DEFAULT_WORKER_TMPFS_SIZE,
     K8S_ORCHESTRATOR_UV_CACHE_DIR,
     K8S_ORCHESTRATOR_UV_PYTHON_DIR,
     WORKER_BASE_ENV,
     WORKER_ROUTE_FILE,
     WORKER_SECCOMP_PROFILE_TYPE,
+    WORKER_SHARED_MOUNT,
     WORKER_UID,
     WORKER_UV_CACHE_DIR,
     WORKER_UV_PYTHON_DIR,
@@ -17,6 +19,8 @@ from app.executor.worker_runtime import (
     build_k8s_pod_security_context,
     k8s_worker_volume_mount_specs,
     orchestrator_uv_cache_matches_worker_pvc,
+    resolve_shared_pipelines_dir,
+    sanitize_tmpfs_size,
     worker_base_env,
     worker_container_user,
     worker_security_spec,
@@ -93,4 +97,52 @@ def test_docker_worker_config_expectations():
     source = Path(executor_core.__file__).read_text(encoding="utf-8")
     assert '"read_only": True' in source
     assert '"user": worker_container_user()' in source
-    assert '"/tmp": "size=64m"' in source
+    assert '"/tmp": f"size={effective_tmpfs_size}"' in source
+    assert DEFAULT_WORKER_TMPFS_SIZE == "64m"
+    assert WORKER_SHARED_MOUNT == "/app/shared"
+
+
+def test_sanitize_tmpfs_size():
+    assert sanitize_tmpfs_size(None) == "64m"
+    assert sanitize_tmpfs_size("") == "64m"
+    assert sanitize_tmpfs_size("4G") == "4g"
+    assert sanitize_tmpfs_size("512m") == "512m"
+    assert sanitize_tmpfs_size("64m,exec,suid") == "64m"
+    assert sanitize_tmpfs_size("../etc") == "64m"
+
+
+def test_resolve_shared_pipelines_dir(tmp_path):
+    assert resolve_shared_pipelines_dir(tmp_path) is None
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    assert resolve_shared_pipelines_dir(tmp_path) == shared.resolve()
+
+    # Symlink escaping pipelines_dir must be rejected
+    outside = tmp_path.parent / f"outside_{tmp_path.name}"
+    outside.mkdir(exist_ok=True)
+    try:
+        escaped_base = tmp_path / "base"
+        escaped_base.mkdir()
+        (escaped_base / "shared").symlink_to(outside)
+        assert resolve_shared_pipelines_dir(escaped_base) is None
+    finally:
+        outside.rmdir()
+
+
+def test_pipeline_metadata_tmpfs_size():
+    from app.services.pipeline_discovery import PipelineMetadata
+
+    meta = PipelineMetadata(
+        tmpfs_size="4g",
+        schedules=[
+            {
+                "id": "pf-00z",
+                "schedule_cron": "30 7 * * *",
+                "tmpfs_size": "8g",
+            }
+        ],
+    )
+    assert meta.tmpfs_size == "4g"
+    assert meta.to_dict()["tmpfs_size"] == "4g"
+    assert meta.schedules[0]["tmpfs_size"] == "8g"

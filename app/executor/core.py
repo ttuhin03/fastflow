@@ -62,8 +62,11 @@ from app.executor.thread_pools import control_pool, stream_pool
 from app.executor.worker_runtime import (
     WORKER_APP_MOUNT,
     WORKER_ROUTE_FILE,
+    WORKER_SHARED_MOUNT,
     WORKER_UV_CACHE_DIR,
     WORKER_UV_PYTHON_DIR,
+    resolve_shared_pipelines_dir,
+    sanitize_tmpfs_size,
     worker_base_env,
     worker_container_user,
 )
@@ -678,6 +681,10 @@ async def _run_container_task(
         effective_cpu_soft_limit = _cpu_soft if _cpu_soft is not None else getattr(pipeline.metadata, "cpu_soft_limit", None)
         _mem_soft = schedule_config.get("mem_soft_limit") if schedule_config else None
         effective_mem_soft_limit = _mem_soft if _mem_soft is not None else getattr(pipeline.metadata, "mem_soft_limit", None)
+        _tmpfs_size = schedule_config.get("tmpfs_size") if schedule_config else None
+        effective_tmpfs_size = sanitize_tmpfs_size(
+            _tmpfs_size if _tmpfs_size is not None else getattr(pipeline.metadata, "tmpfs_size", None)
+        )
         _timeout = schedule_config.get("timeout") if schedule_config else None
         if _timeout is not None:
             effective_timeout = None if _timeout == 0 else _timeout
@@ -769,6 +776,9 @@ async def _run_container_task(
             uv_python_host_path: {"bind": WORKER_UV_PYTHON_DIR, "mode": "rw"},
             str(route_host_path): {"bind": WORKER_ROUTE_FILE, "mode": "rw"},
         }
+        if resolve_shared_pipelines_dir(config.PIPELINES_DIR) is not None:
+            shared_host_path = str(Path(pipelines_base_path) / "shared")
+            volumes_dict[shared_host_path] = {"bind": WORKER_SHARED_MOUNT, "mode": "ro"}
         if pipeline.get_entry_type() == "notebook":
             runners_host_path = _get_host_path_for_volume(
                 client, str(config.RUNNERS_DIR), config.RUNNERS_HOST_DIR
@@ -791,7 +801,7 @@ async def _run_container_task(
             },
             "user": worker_container_user(),
             "read_only": True,
-            "tmpfs": {"/tmp": "size=64m"},
+            "tmpfs": {"/tmp": f"size={effective_tmpfs_size}"},
             "auto_remove": False,  # Wird manuell entfernt
             "detach": True,
             "log_config": {
