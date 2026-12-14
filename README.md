@@ -81,8 +81,14 @@ cp .env.example .env
 
 # 2. Generate encryption key (IMPORTANT!)
 # Generates a key and prints it. Add it to .env under ENCRYPTION_KEY.
-# For login: GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, INITIAL_ADMIN_EMAIL in .env (see Login section).
 python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+
+# 3. Setup login:
+# See docs/docs/oauth for instructions for github, google.
+# Set corresponding variables in .env, e.g. GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, INITIAL_ADMIN_EMAIL in .env (see Login section).
+
+# 3. Build the worker image
+docker build -f Dockerfile.worker -t fastflow-worker:latest .
 
 # 3. Start
 docker compose up -d
