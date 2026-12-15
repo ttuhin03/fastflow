@@ -650,7 +650,7 @@ async def _run_container_task(
     container = None
     log_file_path = None
     metrics_file_path = None
-    route_host_path: Optional[Path] = None
+    route_file_path: Optional[Path] = None
     
     # Session für diese Task erstellen
     session_gen = get_session()
@@ -748,14 +748,15 @@ async def _run_container_task(
         )
         
         # Route-File für FASTFLOW_ROUTE_FILE: liegt in LOGS_DIR/routes/{run_id}.route
-        # Der Host-Pfad wird via _get_host_path_for_volume aufgelöst (analog zu PIPELINES_DIR)
+        # Datei im Container-Pfad anlegen/lesen/löschen, Host-Pfad nur für den Docker-Bind-Mount verwenden
+        routes_dir = config.LOGS_DIR / "routes"
+        routes_dir.mkdir(parents=True, exist_ok=True)
+        route_file_path = routes_dir / f"{run_id}.route"
+        route_file_path.touch()  # Muss vor dem Docker-Mount existieren
         logs_host_path = _get_host_path_for_volume(
             client, str(config.LOGS_DIR), config.LOGS_HOST_DIR
         )
-        routes_dir = Path(logs_host_path) / "routes"
-        routes_dir.mkdir(parents=True, exist_ok=True)
-        route_host_path = routes_dir / f"{run_id}.route"
-        route_host_path.touch()  # Muss vor dem Docker-Mount existieren
+        route_host_path = Path(logs_host_path) / "routes" / f"{run_id}.route"
 
         # Basis-Env für uv (Cache + Python-Install); env_vars/Secrets können überschreiben
         container_env = worker_base_env(env_vars)
@@ -944,11 +945,11 @@ async def _run_container_task(
         # Route-File lesen (sofort nach Exit, bevor Cleanup greifen könnte)
         _route: Optional[str] = None
         try:
-            if route_host_path.exists():
-                content = route_host_path.read_text(encoding="utf-8").strip()
+            if route_file_path.exists():
+                content = route_file_path.read_text(encoding="utf-8").strip()
                 if content:
                     _route = content
-                route_host_path.unlink(missing_ok=True)
+                route_file_path.unlink(missing_ok=True)
         except Exception as _route_err:
             logger.debug("Route-File konnte nicht gelesen werden für Run %s: %s", run_id, _route_err)
 
@@ -1212,8 +1213,8 @@ async def _run_container_task(
 
         # Route-File aufräumen (falls noch nicht geschehen)
         try:
-            if route_host_path is not None and route_host_path.exists():
-                route_host_path.unlink(missing_ok=True)
+            if route_file_path is not None and route_file_path.exists():
+                route_file_path.unlink(missing_ok=True)
         except Exception:
             pass
         
