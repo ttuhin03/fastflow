@@ -57,6 +57,35 @@ pipelines/data_job/
 
 Note: The **working directory** in the container is the pipeline folder. Relative imports like `from . import utils` or `import utils` (when `utils.py` is in the same folder) work.
 
+### 1.3 Shared folder across pipelines (`pipelines/shared/`)
+
+When multiple pipelines need the same helper modules (e.g. API clients, schemas, storage helpers), place them in a top-level **`shared/`** folder inside your pipelines directory (`PIPELINES_DIR/shared`):
+
+```
+pipelines/
+├── shared/
+│   ├── __init__.py
+│   └── storage.py
+├── ingest_daily/
+│   ├── main.py          # from shared.storage import upload_file
+│   ├── pipeline.json
+│   └── requirements.txt
+└── cleanup_monthly/
+    ├── main.py          # from shared.storage import delete_expired
+    ├── pipeline.json
+    └── requirements.txt
+```
+
+How Fast-Flow handles `pipelines/shared/`:
+
+- **Ignored by pipeline discovery:** Keep `pipelines/shared/` free of `main.py` and `main.ipynb` so Fast-Flow does not register `shared` as a runnable pipeline.
+- **Available at `/app/shared` in every run:** Because each worker runs with `/app` as its working directory, every script and notebook pipeline can import `from shared import ...` directly without modifying `PYTHONPATH` or `sys.path`:
+  - **Docker executor:** Mounted **read-only** at `/app/shared`.
+  - **Kubernetes executor:** Copied into `/app/shared` in the isolated run directory before startup (skipped if the pipeline already has its own `shared/` subfolder).
+- **Dependencies live per pipeline:** `pipelines/shared/` has no `requirements.txt` of its own – list any third-party packages used by imported `shared` modules in each consuming pipeline's `requirements.txt`.
+- **Read-only at runtime:** Never write temporary or output files into `/app/shared`; use `/tmp` (or `/app`) instead.
+- **Local testing:** To run tests locally from outside `pipelines/` with the same `from shared import ...` imports, add `pipelines` to `PYTHONPATH` (for example `pythonpath = ["pipelines"]` under `[tool.pytest.ini_options]` in `pyproject.toml`).
+
 ---
 
 ## 2. Retries and timeout
