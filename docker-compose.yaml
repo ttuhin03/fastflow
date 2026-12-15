@@ -41,6 +41,7 @@ services:
       dockerfile: Dockerfile
     container_name: fastflow-orchestrator
     image: fastflow-orchestrator:latest
+    user: "${FASTFLOW_UID:-1001}:${FASTFLOW_GID:-1001}"
     # Zeit für den Graceful Shutdown, bevor Docker SIGKILL sendet. Muss über
     # GRACEFUL_SHUTDOWN_TIMEOUT (Default 8s) liegen, sonst wird der Orchestrator
     # mitten im Stoppen der Pipeline-Container abgeschossen und deren Runs

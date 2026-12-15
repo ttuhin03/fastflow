@@ -72,6 +72,17 @@ if [ ! -f ".env" ]; then
 fi
 echo "✅ .env-Datei vorhanden"
 
+ENV_FASTFLOW_UID=$(sed -n 's/^FASTFLOW_UID=//p' .env | tail -n 1)
+ENV_FASTFLOW_GID=$(sed -n 's/^FASTFLOW_GID=//p' .env | tail -n 1)
+export FASTFLOW_UID="${FASTFLOW_UID:-${ENV_FASTFLOW_UID:-${SUDO_UID:-$(id -u)}}}"
+export FASTFLOW_GID="${FASTFLOW_GID:-${ENV_FASTFLOW_GID:-${SUDO_GID:-$(id -g)}}}"
+if [[ ! "$FASTFLOW_UID" =~ ^[1-9][0-9]*$ ]] || [[ ! "$FASTFLOW_GID" =~ ^[1-9][0-9]*$ ]]; then
+    echo "❌ FASTFLOW_UID und FASTFLOW_GID müssen positive numerische IDs sein."
+    exit 1
+fi
+grep -q '^FASTFLOW_UID=.' .env || echo "FASTFLOW_UID=$FASTFLOW_UID" >> .env
+grep -q '^FASTFLOW_GID=.' .env || echo "FASTFLOW_GID=$FASTFLOW_GID" >> .env
+
 # Erstelle Verzeichnisse (für Volume-Mounts)
 echo "📁 Erstelle Verzeichnisse..."
 mkdir -p pipelines logs data data/uv_cache
@@ -79,11 +90,11 @@ echo "✅ Verzeichnisse erstellt"
 
 # Baue Docker-Image (falls nötig)
 echo "🔨 Baue Docker-Image (falls nötig)..."
-docker-compose build
+docker compose build
 
 # Starte Container
 echo "🚀 Starte Container..."
-docker-compose up -d
+docker compose up -d
 
 echo ""
 echo "========================================"
@@ -109,5 +120,5 @@ echo ""
 read -p "Logs jetzt anzeigen? (j/n) " -n 1 -r
 echo
 if [[ $REPLY =~ ^[JjYy]$ ]]; then
-    docker-compose logs -f orchestrator
+    docker compose logs -f orchestrator
 fi

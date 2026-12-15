@@ -7,6 +7,7 @@ stay aligned with readOnlyRootFilesystem + non-root policies.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, TypedDict
@@ -59,7 +60,7 @@ class WorkerVolumeMountSpec(TypedDict):
 
 
 def worker_container_user() -> str:
-    return f"{WORKER_UID}:{WORKER_GID}"
+    return f"{os.getuid()}:{os.getgid()}"
 
 
 def sanitize_tmpfs_size(value: Optional[str]) -> str:

@@ -90,8 +90,10 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 # 3. Build the worker image
 docker build -f Dockerfile.worker -t fastflow-worker:latest .
 
-# 3. Start
-docker compose up -d
+# 4. Start: check Docker, create .env and encryption key if missing,
+#    store host UID/GID in .env, create volume directories, build, and run
+./start-docker.sh
+
 
 # 4. View logs
 docker compose logs -f orchestrator
