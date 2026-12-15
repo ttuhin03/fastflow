@@ -39,6 +39,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        FASTFLOW_UID: "${FASTFLOW_UID:-1001}"
+        FASTFLOW_GID: "${FASTFLOW_GID:-1001}"
     container_name: fastflow-orchestrator
     image: fastflow-orchestrator:latest
     user: "${FASTFLOW_UID:-1001}:${FASTFLOW_GID:-1001}"
@@ -106,7 +109,10 @@ services:
       - UV_PYTHON_INSTALL_DIR=/app/data/uv_python
       - WORKER_BASE_IMAGE=fastflow-worker:latest
       - PYTHONDONTWRITEBYTECODE=1
+      - HOME=/tmp
       - TMPDIR=/tmp
+      - USER=fastflow
+      - LOGNAME=fastflow
       # OAuth-Redirect: Frontend wird vom gleichen Server (Orchestrator) auf :8000 ausgeliefert
       - FRONTEND_URL=http://localhost:${PORT:-8000}
       - BASE_URL=http://localhost:${PORT:-8000}
@@ -147,6 +153,18 @@ services:
     networks:
       - fastflow-network
 
+  # Build-only Definition für das Pipeline-Worker-Image (scale: 0 startet keinen Container,
+  # wird aber von `docker compose build` automatisch mit FASTFLOW_UID/FASTFLOW_GID aus .env gebaut).
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+      args:
+        FASTFLOW_UID: "${FASTFLOW_UID:-1001}"
+        FASTFLOW_GID: "${FASTFLOW_GID:-1001}"
+    image: fastflow-worker:latest
+    scale: 0
+
   # Docusaurus-Doku (statisch, Port 3001)
   docs:
     build:
@@ -171,8 +189,7 @@ networks:
     driver: bridge
 
 # Hinweise:
-# - Worker-Image vor Start bauen: docker build -f Dockerfile.worker -t fastflow-worker:latest .
-# - WORKER_BASE_IMAGE=fastflow-worker:latest (Non-Root, read-only root, /runner für Notebooks)
+# - WORKER_BASE_IMAGE=fastflow-worker:latest wird von `docker compose build` automatisch mitgebaut (scale: 0)
 # - Docker-Socket-Mount ist erforderlich für Container-Management
 # - Alle Volumes sind konfigurierbar über Environment-Variablen
 # - .env-Datei sollte im Projekt-Root erstellt werden (siehe .env.example)

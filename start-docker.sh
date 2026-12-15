@@ -15,12 +15,18 @@ if [ ! -f "docker-compose.yaml" ]; then
     exit 1
 fi
 
-# Prüfe Docker
+# Prüfe Docker & Docker Compose >= v5
 if ! docker ps > /dev/null 2>&1; then
     echo "❌ Fehler: Docker läuft nicht. Bitte starte Docker Desktop."
     exit 1
 fi
-echo "✅ Docker läuft"
+COMPOSE_VERSION="$(docker compose version --short 2>/dev/null | sed 's/^v//')"
+COMPOSE_MAJOR="${COMPOSE_VERSION%%.*}"
+if [[ -z "$COMPOSE_MAJOR" ]] || ! [[ "$COMPOSE_MAJOR" =~ ^[0-9]+$ ]] || (( COMPOSE_MAJOR < 5 )); then
+    echo "❌ Fehler: Docker Compose v5+ erforderlich (gefunden: ${COMPOSE_VERSION:-nicht installiert})."
+    exit 1
+fi
+echo "✅ Docker & Docker Compose v${COMPOSE_VERSION} laufen"
 
 # Prüfe .env-Datei
 if [ ! -f ".env" ]; then
@@ -127,8 +133,8 @@ for volume_dir in \
 done
 echo "✅ Verzeichnisse erstellt"
 
-# Baue Docker-Image (falls nötig)
-echo "🔨 Baue Docker-Image (falls nötig)..."
+# Baue Docker-Images (falls nötig)
+echo "🔨 Baue Docker-Images (falls nötig)..."
 docker compose build
 
 # Starte Container

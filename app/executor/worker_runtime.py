@@ -39,6 +39,8 @@ WORKER_BASE_ENV: Dict[str, str] = {
     "PYTHONDONTWRITEBYTECODE": "1",
     "HOME": WORKER_TMP_DIR,
     "TMPDIR": WORKER_TMP_DIR,
+    "USER": "worker",
+    "LOGNAME": "worker",
 }
 
 

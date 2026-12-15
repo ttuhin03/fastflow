@@ -8,7 +8,7 @@ sidebar_position: 2
 
 ## Prerequisites
 
-- **Docker** & Docker Compose  
+- **Docker** & **Docker Compose v5+**
 - **Python 3.11+** (for local development only)
 
 ## Option 1: Docker (recommended for production)

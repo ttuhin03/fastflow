@@ -96,10 +96,16 @@ COPY pipelines/ ./pipelines-seed/
 COPY entrypoint.sh .
 RUN chmod +x entrypoint.sh
 
-# Non-root User anlegen (feste UID/GID 1001 für K8s securityContext)
-RUN groupadd -g 1001 fastflow && useradd -u 1001 -g fastflow -d /app -s /sbin/nologin fastflow \
-    && chown -R fastflow:fastflow /app
+# Non-root User anlegen (Standard 1001:1001 für K8s; per Build-Arg an Host-UID/GID anpassbar)
+ARG FASTFLOW_UID=1001
+ARG FASTFLOW_GID=1001
+RUN groupadd -o -g "${FASTFLOW_GID}" fastflow \
+    && useradd -o -u "${FASTFLOW_UID}" -g "${FASTFLOW_GID}" -d /tmp -s /sbin/nologin fastflow \
+    && chown -R "${FASTFLOW_UID}:${FASTFLOW_GID}" /app
 
+ENV HOME=/tmp \
+    USER=fastflow \
+    LOGNAME=fastflow
 USER fastflow
 
 # Exponiere Port für FastAPI

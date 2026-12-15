@@ -41,6 +41,8 @@ def test_worker_base_env_includes_home_and_route_file():
     assert env["FASTFLOW_ROUTE_FILE"] == WORKER_ROUTE_FILE
     assert env["HOME"] == "/tmp"
     assert env["TMPDIR"] == "/tmp"
+    assert env["USER"] == "worker"
+    assert env["LOGNAME"] == "worker"
     assert env["PIPELINE"] == "demo"
     assert env["UV_CACHE_DIR"] == WORKER_BASE_ENV["UV_CACHE_DIR"]
 
