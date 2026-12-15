@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { LuTriangleAlert } from 'react-icons/lu'
 import { useRefetchInterval } from '../hooks/useRefetchInterval'
@@ -86,7 +87,7 @@ function shortCommitHash(lc: SyncStatus['last_commit']): string {
   return ''
 }
 
-type Translate = (key: string, options?: Record<string, unknown>) => string
+type Translate = TFunction
 
 /**
  * Eintrag aus GET /sync/logs. Welche Felder gefüllt sind, hängt am Event —
