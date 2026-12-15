@@ -57,9 +57,18 @@ services:
     # Der Orchestrator kommuniziert über HTTP mit dem Proxy (http://docker-proxy:2375)
     volumes:
       # Pipeline-Repository (wird als Volume gemountet, konfigurierbar)
-      - ${PIPELINES_DIR}:/app/pipelines:rw
+      - type: bind
+        source: ${PIPELINES_DIR}
+        target: /app/pipelines
+        bind:
+          create_host_path: false
       # Runner-Skripte (Notebook-Runner etc.) – Host-Pfad wird für Worker-Volume benötigt
-      - ./app/runners:/app/app/runners:ro
+      - type: bind
+        source: ./app/runners
+        target: /app/app/runners
+        read_only: true
+        bind:
+          create_host_path: false
       # Log-Verzeichnis (persistente Logs)
       - type: bind
         source: ${LOGS_DIR}
