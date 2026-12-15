@@ -54,6 +54,7 @@ class PipelineMetadata:
         encrypted_env: Optional[Dict[str, str]] = None,
         schedules: Optional[List[Dict[str, Any]]] = None,
         secrets: Optional[List[str]] = None,
+        tmpfs_size: Optional[str] = None,
     ):
         """
         Initialisiert Pipeline-Metadaten.
@@ -137,6 +138,11 @@ class PipelineMetadata:
         self.encrypted_env = self._normalize_encrypted_env(encrypted_env)
         self.schedules = self._normalize_schedules(schedules) if schedules else []
         self.secrets = self._normalize_secrets(secrets)
+        self.tmpfs_size = (
+            str(tmpfs_size).strip()
+            if isinstance(tmpfs_size, str) and tmpfs_size.strip()
+            else None
+        )
         self._validate_webhook_keys_no_duplicates()
 
     @staticmethod
@@ -195,6 +201,12 @@ class PipelineMetadata:
             cpu_soft_limit = float(cpu_soft) if cpu_soft is not None and isinstance(cpu_soft, (int, float)) else None
             mem_soft = item.get("mem_soft_limit")
             mem_soft_limit = str(mem_soft).strip() if mem_soft is not None and str(mem_soft).strip() else None
+            tmpfs_raw = item.get("tmpfs_size")
+            tmpfs_size_schedule = (
+                str(tmpfs_raw).strip()
+                if isinstance(tmpfs_raw, str) and tmpfs_raw.strip()
+                else None
+            )
             timeout_val = item.get("timeout")
             if timeout_val is not None:
                 try:
@@ -232,6 +244,7 @@ class PipelineMetadata:
                 "mem_hard_limit": mem_hard_limit,
                 "cpu_soft_limit": cpu_soft_limit,
                 "mem_soft_limit": mem_soft_limit,
+                "tmpfs_size": tmpfs_size_schedule,
                 "timeout": timeout_schedule,
                 "retry_attempts": retry_attempts_schedule,
                 "retry_strategy": retry_strategy_schedule,
@@ -319,6 +332,8 @@ class PipelineMetadata:
             result["cpu_soft_limit"] = self.cpu_soft_limit
         if self.mem_soft_limit is not None:
             result["mem_soft_limit"] = self.mem_soft_limit
+        if self.tmpfs_size is not None:
+            result["tmpfs_size"] = self.tmpfs_size
         if self.timeout is not None:
             result["timeout"] = self.timeout
         if self.retry_attempts is not None:
@@ -731,6 +746,7 @@ def _load_pipeline_metadata(
             encrypted_env=encrypted_env if encrypted_env else None,
             schedules=schedules if schedules else None,
             secrets=secrets if secrets else None,
+            tmpfs_size=data.get("tmpfs_size"),
         )
 
         return metadata

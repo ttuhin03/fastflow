@@ -44,6 +44,7 @@ from app.executor.worker_runtime import (
     build_k8s_container_security_context,
     build_k8s_pod_security_context,
     k8s_worker_volume_mount_specs,
+    resolve_shared_pipelines_dir,
     worker_base_env,
 )
 
@@ -108,6 +109,9 @@ def _copy_pipeline_to_shared(pipeline: DiscoveredPipeline, run_id: UUID) -> Path
         else:
             p.unlink(missing_ok=True)
     shutil.copytree(pipeline.path, dest, dirs_exist_ok=True)
+    shared_dir = resolve_shared_pipelines_dir(app_config.PIPELINES_DIR)
+    if shared_dir is not None and not (dest / "shared").exists():
+        shutil.copytree(shared_dir, dest / "shared", dirs_exist_ok=True)
     # copytree schliesst mit copystat(src, dest) ab und hängt dem Ziel damit die
     # mtime der *Quelle* an — beim Pipeline-Verzeichnis aus dem Git-Checkout also
     # ein Datum von vor Wochen. Der Waisen-Sweep misst an dieser mtime das Alter

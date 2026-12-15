@@ -7,16 +7,21 @@ stay aligned with readOnlyRootFilesystem + non-root policies.
 
 from __future__ import annotations
 
+from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, TypedDict
 
 WORKER_UID = 1001
 WORKER_GID = 1001
 
 WORKER_APP_MOUNT = "/app"
+WORKER_SHARED_MOUNT = f"{WORKER_APP_MOUNT}/shared"
 WORKER_UV_CACHE_DIR = "/cache/uv"
 WORKER_UV_PYTHON_DIR = "/cache/uv_python"
 WORKER_TMP_DIR = "/tmp"
 WORKER_ROUTE_FILE = f"{WORKER_TMP_DIR}/.fastflow_route"
+DEFAULT_WORKER_TMPFS_SIZE = "64m"
+_TMPFS_SIZE_PATTERN = re.compile(r"^\d+[kmgKMG]?$")
 
 # Orchestrator on K8s: cache-PVC mounted at /shared (same PVC subdirs as worker jobs).
 K8S_SHARED_CACHE_MOUNT = "/shared"
@@ -55,6 +60,30 @@ class WorkerVolumeMountSpec(TypedDict):
 
 def worker_container_user() -> str:
     return f"{WORKER_UID}:{WORKER_GID}"
+
+
+def sanitize_tmpfs_size(value: Optional[str]) -> str:
+    """Validate Docker /tmp tmpfs size (e.g. '64m', '4g'); fall back to 64m."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if _TMPFS_SIZE_PATTERN.match(stripped):
+            return stripped.lower()
+    return DEFAULT_WORKER_TMPFS_SIZE
+
+
+def resolve_shared_pipelines_dir(pipelines_dir: Path) -> Optional[Path]:
+    """Return pipelines/shared if it is a real directory inside pipelines_dir."""
+    shared_dir = pipelines_dir / "shared"
+    if not shared_dir.is_dir():
+        return None
+    try:
+        resolved_base = pipelines_dir.resolve()
+        resolved_shared = shared_dir.resolve()
+        if not resolved_shared.is_relative_to(resolved_base):
+            return None
+    except OSError:
+        return None
+    return resolved_shared
 
 
 def worker_base_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
