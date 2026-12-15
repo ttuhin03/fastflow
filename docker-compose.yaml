@@ -57,17 +57,33 @@ services:
     # Der Orchestrator kommuniziert über HTTP mit dem Proxy (http://docker-proxy:2375)
     volumes:
       # Pipeline-Repository (wird als Volume gemountet, konfigurierbar)
-      - ${PIPELINES_DIR:-./pipelines}:/app/pipelines:rw
+      - ${PIPELINES_DIR}:/app/pipelines:rw
       # Runner-Skripte (Notebook-Runner etc.) – Host-Pfad wird für Worker-Volume benötigt
       - ./app/runners:/app/app/runners:ro
       # Log-Verzeichnis (persistente Logs)
-      - ${LOGS_DIR:-./logs}:/app/logs:rw
+      - type: bind
+        source: ${LOGS_DIR}
+        target: /app/logs
+        bind:
+          create_host_path: false
       # Daten-Verzeichnis (Datenbank, persistente Daten)
-      - ${DATA_DIR:-./data}:/app/data:rw
+      - type: bind
+        source: ${DATA_DIR}
+        target: /app/data
+        bind:
+          create_host_path: false
       # UV-Cache-Verzeichnis (shared zwischen allen Container-Runs)
-      - ${UV_CACHE_DIR:-./data/uv_cache}:/app/data/uv_cache:rw
+      - type: bind
+        source: ${UV_CACHE_DIR}
+        target: /app/data/uv_cache
+        bind:
+          create_host_path: false
       # UV-Python-Installationen (uv python install; für Preheating und Worker)
-      - ${DATA_DIR:-./data}/uv_python:/app/data/uv_python:rw
+      - type: bind
+        source: ${DATA_DIR}/uv_python
+        target: /app/data/uv_python
+        bind:
+          create_host_path: false
     
     # Environment-Variablen (aus .env oder direkt)
     env_file:
