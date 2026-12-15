@@ -109,7 +109,7 @@ def _copy_pipeline_to_shared(pipeline: DiscoveredPipeline, run_id: UUID) -> Path
         else:
             p.unlink(missing_ok=True)
     shutil.copytree(pipeline.path, dest, dirs_exist_ok=True)
-    shared_dir = resolve_shared_pipelines_dir(config.PIPELINES_DIR)
+    shared_dir = resolve_shared_pipelines_dir(app_config.PIPELINES_DIR)
     if shared_dir is not None and not (dest / "shared").exists():
         shutil.copytree(shared_dir, dest / "shared", dirs_exist_ok=True)
     # copytree schliesst mit copystat(src, dest) ab und hängt dem Ziel damit die
