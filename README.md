@@ -67,7 +67,7 @@ Get Fast-Flow running in minutes.
 
 ### Prerequisites
 
-- **Docker** & Docker Compose (for Option 1 and local pipeline runs in Docker mode)
+- **Docker** & **Docker Compose v5+** (for Option 1 and local pipeline runs in Docker mode)
 - **Python 3.11+** (for local development / key generation only)
 - **Kubernetes** + **kubectl** (for Option 3; Docker on the workstation is often still needed to build images)
 
@@ -87,17 +87,13 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 # See docs/docs/oauth for instructions for github, google.
 # Set corresponding variables in .env, e.g. GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, INITIAL_ADMIN_EMAIL in .env (see Login section).
 
-# 3. Build the worker image
-docker build -f Dockerfile.worker -t fastflow-worker:latest .
+# 4. Start: check Docker & Compose v5+, create .env and encryption key if missing,
+#    store host UID/GID in .env, create volume directories, build images (incl. worker), and run
+./start-docker.sh
 
-# 3. Start
-docker compose up -d
-
-# 4. View logs
+# 5. View logs
 docker compose logs -f orchestrator
 ```
-
-> Note: If your system still uses the legacy CLI, the same commands work with `docker-compose`.
 
 **Open UI:** [http://localhost:8000](http://localhost:8000)
 

@@ -1,5 +1,6 @@
 """Security and K8s alignment tests for hardened worker/orchestrator runtimes."""
 
+import os
 from pathlib import Path
 
 from kubernetes import client
@@ -40,12 +41,14 @@ def test_worker_base_env_includes_home_and_route_file():
     assert env["FASTFLOW_ROUTE_FILE"] == WORKER_ROUTE_FILE
     assert env["HOME"] == "/tmp"
     assert env["TMPDIR"] == "/tmp"
+    assert env["USER"] == "worker"
+    assert env["LOGNAME"] == "worker"
     assert env["PIPELINE"] == "demo"
     assert env["UV_CACHE_DIR"] == WORKER_BASE_ENV["UV_CACHE_DIR"]
 
 
 def test_worker_container_user_matches_uid():
-    assert worker_container_user() == f"{WORKER_UID}:{WORKER_UID}"
+    assert worker_container_user() == f"{os.getuid()}:{os.getgid()}"
 
 
 def test_worker_security_spec_hardened():

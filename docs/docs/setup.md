@@ -23,7 +23,7 @@ For the complete reference of all variables, see [Configuration](/docs/deploymen
 
 | Prerequisite | Purpose |
 |---------------|--------|
-| **Docker & Docker Compose** | To start the orchestrator and pipeline containers. |
+| **Docker & Docker Compose v5+** | To build the orchestrator/worker images and start pipeline containers. |
 | **Python 3.11+** | For local development only (e.g. `uvicorn`, `pip`, key generation). |
 | **Git** | If you sync pipelines from a repository (optional, otherwise local directory). |
 

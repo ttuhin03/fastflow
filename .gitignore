@@ -231,6 +231,7 @@ data/uv_cache/
 
 # Pipelines (wird als Volume gemountet)
 pipelines/
+!docs/docs/pipelines
 
 # GitHub Apps Private Key
 data/github_app_key.pem
@@ -246,3 +247,5 @@ design-reference/
 .local/
 .DS_Store
 Thumbs.db
+
+**requirements.txt.lock

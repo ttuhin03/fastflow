@@ -276,8 +276,8 @@ Fastflow sets `FASTFLOW_ROUTE_FILE` as an env var with the path to a writable fi
 | Field | Type | Description |
 |------|-----|--------------|
 | `default_env` | Object, optional | Default env vars on every run. Merged with UI env vars (UI takes precedence). **Do not put secrets here** – use `encrypted_env` (see next row). |
-| `encrypted_env` | Object, optional | **Encrypted** env vars (key → ciphertext). Values are encrypted with the server `ENCRYPTION_KEY`; plaintext never in the file. In the UI under "Secrets" → "Encrypt for pipeline.json", enter plaintext, generate ciphertext, and **manually** enter it here. At runtime the server decrypts and provides values to the pipeline environment. |
-| `secrets` | Array[String], optional | Allow-list of secret **keys** from the global database-backed Secrets store that this pipeline is entitled to receive as env vars at runtime. Each run only gets the keys listed here – nothing is injected by default. A pipeline that doesn't need database secrets should omit this field. |
+| `encrypted_env` | Object, optional | **Encrypted** env vars (key → ciphertext). Values are encrypted with the server `ENCRYPTION_KEY`; plaintext never in the file. In the UI under "Secrets" → "Encrypt for pipeline.json", enter plaintext, generate ciphertext, and **manually** enter it here. The app does not store the value. At runtime the server decrypts and provides values to the pipeline environment. |
+| `secrets` | Array[String], optional | Allow-list of secret **keys** from the global database-backed Secrets store that this pipeline is entitled to receive as env vars at runtime. Each secret must be manually inserted into the db. Each run only gets the keys listed here – nothing is injected by default. A pipeline that doesn't need database secrets should omit this field. |
 
 **Example `encrypted_env`:** Encrypt plaintext in the UI, then enter in pipeline.json:
 

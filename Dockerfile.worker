@@ -13,18 +13,26 @@ LABEL maintainer="Fast-Flow Orchestrator"
 LABEL description="Pipeline-Worker: uv + Notebook-Runner, Python via uv python install"
 
 # Security-Patches der Basis-Layer nachziehen (u. a. libgnutls30
-# CVE-2026-42010 / CVE-2026-33845, fixed in 3.7.9-2+deb12u7).
+# CVE-2026-42010 / CVE-2026-33845, fixed in 3.7.9-2+deb12u7) und
+# System-Root-CAs für TLS-Clients (OpenSSL / rustls-native-certs) installieren.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Runner-Verzeichnis (nb_runner.py etc.) – in K8s gibt es keinen Host-Pfad dafür
 COPY app/runners /runner
 
-# Non-root User anlegen (feste UID/GID 1001 passend zum Orchestrator)
-RUN groupadd -g 1001 worker && useradd -u 1001 -g worker -d /runner -s /sbin/nologin worker \
-    && chown -R worker:worker /runner
+# Non-root User anlegen (Standard 1001:1001 für K8s; per Build-Arg an Host-UID/GID anpassbar)
+ARG FASTFLOW_UID=1001
+ARG FASTFLOW_GID=1001
+RUN groupadd -o -g "${FASTFLOW_GID}" worker \
+    && useradd -o -u "${FASTFLOW_UID}" -g "${FASTFLOW_GID}" -d /tmp -s /sbin/nologin worker \
+    && chown -R "${FASTFLOW_UID}:${FASTFLOW_GID}" /runner
 
+ENV HOME=/tmp \
+    USER=worker \
+    LOGNAME=worker
 USER worker
 
 # UV_CACHE_DIR und UV_PYTHON_INSTALL_DIR werden zur Laufzeit als Env gesetzt
