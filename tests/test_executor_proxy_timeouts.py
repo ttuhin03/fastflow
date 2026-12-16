@@ -53,7 +53,8 @@ async def test_wait_survives_multiple_slice_timeouts_and_returns_exit_code(monke
             self.reloads += 1
 
     container = _MultiSliceContainer()
-    result = await executor_core._wait_for_container(container, uuid4(), timeout=2.0)
+    async with asyncio.timeout(2.0):
+        result = await executor_core._wait_for_container(container, uuid4())
 
     assert result == {"StatusCode": 0}
     assert len(container.wait_calls) == 3
@@ -84,7 +85,7 @@ async def test_wait_recovers_from_premature_proxy_close_while_running_and_after_
                 self.attrs = {"State": {"ExitCode": 42}}
 
     container = _ProxyDropContainer()
-    result = await executor_core._wait_for_container(container, uuid4(), timeout=None)
+    result = await executor_core._wait_for_container(container, uuid4())
 
     assert result == {"StatusCode": 42}
     assert container.calls == 2
@@ -105,11 +106,16 @@ async def test_wait_enforces_overall_timeout_deadline(monkeypatch):
         def reload(self):
             pass
 
+    container = _ForeverRunningContainer()
+    run_id = uuid4()
+
+    async def _wait_with_deadline():
+        async with asyncio.timeout(0.18):
+            return await executor_core._wait_for_container(container, run_id)
+
     start = time.monotonic()
     with pytest.raises(asyncio.TimeoutError):
-        await executor_core._wait_for_container(
-            _ForeverRunningContainer(), uuid4(), timeout=0.18
-        )
+        await _wait_with_deadline()
     elapsed = time.monotonic() - start
     assert elapsed < 0.6
 
@@ -136,8 +142,9 @@ async def test_wait_bounds_rapid_early_failures_instead_of_spinning(monkeypatch)
             pass
 
     container = _BrokenWaitEndpointContainer()
+    run_id = uuid4()
     with pytest.raises(requests.exceptions.ChunkedEncodingError):
-        await executor_core._wait_for_container(container, uuid4(), timeout=None)
+        await executor_core._wait_for_container(container, run_id)
 
     assert container.wait_calls == 3
 
@@ -156,8 +163,10 @@ async def test_wait_propagates_reload_daemon_error(monkeypatch):
         def reload(self):
             raise APIError("proxy down")
 
+    container = _DeadDaemonContainer()
+    run_id = uuid4()
     with pytest.raises(APIError):
-        await executor_core._wait_for_container(_DeadDaemonContainer(), uuid4(), timeout=None)
+        await executor_core._wait_for_container(container, run_id)
 
 
 async def test_wait_does_not_spawn_overlapping_workers_when_wait_stalls(monkeypatch):
@@ -189,10 +198,8 @@ async def test_wait_does_not_spawn_overlapping_workers_when_wait_stalls(monkeypa
 
     container = _StalledWaitContainer()
     try:
-        result = await asyncio.wait_for(
-            executor_core._wait_for_container(container, uuid4(), timeout=None),
-            timeout=2.0,
-        )
+        async with asyncio.timeout(2.0):
+            result = await executor_core._wait_for_container(container, uuid4())
     finally:
         release.set()
 

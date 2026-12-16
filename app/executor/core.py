@@ -92,6 +92,7 @@ _docker_client: Optional[docker.DockerClient] = None
 # Concurrency-Tracking
 _running_containers: Dict[UUID, docker.models.containers.Container] = {}
 _concurrency_lock = asyncio.Lock()
+_reattach_tasks: set[asyncio.Task] = set()
 
 # Log-Queues für SSE-Streaming (pro Run-ID)
 _log_queues: Dict[UUID, asyncio.Queue] = {}
@@ -935,7 +936,8 @@ async def _run_container_task(
         # Container-Wait in Slices (< HAProxy 10m-Timeout) mit optionalem Gesamt-Timeout
         if timeout:
             try:
-                exit_code = await _wait_for_container(container, run_id, timeout=timeout)
+                async with asyncio.timeout(timeout):
+                    exit_code = await _wait_for_container(container, run_id)
             except asyncio.TimeoutError as timeout_exc:
                 # Timeout erreicht, Container killen
                 logger.warning(
@@ -952,7 +954,7 @@ async def _run_container_task(
                 exit_code = {"StatusCode": -1}  # Timeout-Exit-Code
         else:
             # Kein Gesamt-Timeout, aber weiterhin in Slices warten (HAProxy-Idle-Timeout)
-            exit_code = await _wait_for_container(container, run_id, timeout=None)
+            exit_code = await _wait_for_container(container, run_id)
         
         # Streaming beenden und die letzten Logzeilen retten, bevor der
         # Container entfernt wird
@@ -1507,17 +1509,8 @@ def _extract_exit_code_if_finished(
 
 async def _reload_if_exited(
     container: docker.models.containers.Container,
-    deadline: Optional[float],
 ) -> Optional[Dict[str, Any]]:
-    coro = control_pool.run(container.reload)
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            coro.close()
-            raise asyncio.TimeoutError()
-        await asyncio.wait_for(coro, timeout=remaining)
-    else:
-        await coro
+    await control_pool.run(container.reload)
     return _extract_exit_code_if_finished(container)
 
 
@@ -1535,7 +1528,10 @@ def _is_expected_wait_slice_timeout(
     return False
 
 
-def _silence_abandoned_future(fut: asyncio.Future) -> None:
+def _silence_if_pending(fut: Optional[asyncio.Future]) -> None:
+    if fut is None or fut.done():
+        return
+
     def _consume(done_fut: asyncio.Future) -> None:
         if not done_fut.cancelled():
             done_fut.exception()
@@ -1543,10 +1539,82 @@ def _silence_abandoned_future(fut: asyncio.Future) -> None:
     fut.add_done_callback(_consume)
 
 
+async def _start_wait_slice(
+    container: docker.models.containers.Container,
+    run_id: UUID,
+) -> Tuple[asyncio.Future, float, float, bool]:
+    slice_timeout = CONTAINER_WAIT_SLICE_SECONDS
+    slice_started = time.monotonic()
+    wait_fut = asyncio.ensure_future(
+        stream_pool.run(lambda s=slice_timeout: container.wait(timeout=s))
+    )
+    wait_budget = slice_timeout + CONTAINER_WAIT_BUFFER_SECONDS
+    try:
+        done, _ = await asyncio.wait({wait_fut}, timeout=wait_budget)
+    except BaseException:
+        _silence_if_pending(wait_fut)
+        raise
+    if wait_fut not in done:
+        logger.warning(
+            "Run %s: container.wait() hat den Buffer-Timeout überschritten – "
+            "wechsle auf reload-Polling, bis der laufende Worker zurückkehrt",
+            run_id,
+        )
+        return wait_fut, slice_started, slice_timeout, False
+    return wait_fut, slice_started, slice_timeout, True
+
+
+async def _poll_stalled_wait_until_done(
+    stalled_fut: asyncio.Future,
+    container: docker.models.containers.Container,
+) -> Optional[Dict[str, Any]]:
+    while True:
+        done, _ = await asyncio.wait({stalled_fut}, timeout=PROXY_STREAM_POLL_INTERVAL_SECONDS)
+        if stalled_fut in done:
+            return None
+        exited = await _reload_if_exited(container)
+        if exited is not None:
+            return exited
+
+
+async def _handle_wait_transient_error(
+    wait_exc: BaseException,
+    run_id: UUID,
+    elapsed: float,
+    slice_timeout: float,
+    rapid_failures: int,
+    container: docker.models.containers.Container,
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    if _is_expected_wait_slice_timeout(wait_exc, elapsed, slice_timeout) or (
+        elapsed >= PROXY_STREAM_STABLE_SECONDS
+    ):
+        rapid_failures = 0
+    else:
+        rapid_failures += 1
+        logger.warning(
+            "Run %s: container.wait() früh abgebrochen (%s, nach %.1fs, Versuch %d/%d)",
+            run_id,
+            wait_exc,
+            elapsed,
+            rapid_failures,
+            PROXY_STREAM_MAX_RAPID_FAILURES,
+        )
+        if rapid_failures >= PROXY_STREAM_MAX_RAPID_FAILURES:
+            raise wait_exc
+
+    exited = await _reload_if_exited(container)
+    if exited is not None:
+        return exited, rapid_failures
+
+    if rapid_failures > 0:
+        backoff = PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
+        await asyncio.sleep(backoff)
+    return None, rapid_failures
+
+
 async def _wait_for_container(
     container: docker.models.containers.Container,
     run_id: UUID,
-    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Wartet in begrenzten Slices auf das Ende eines Containers.
@@ -1555,106 +1623,35 @@ async def _wait_for_container(
     10 Minuten (HAProxy ``timeout client/server 10m``) mit
     ``ChunkedEncodingError("Response ended prematurely")``. Durch Slices unter
     10 Minuten und Status-Check via ``container.reload()`` überleben langlaufende
-    Pipelines (mit und ohne Gesamt-Timeout) den Proxy-Timeout, ohne dass echte
-    Daemon-Ausfälle oder ``stream_pool``-Leaks maskiert werden.
+    Pipelines den Proxy-Timeout. Ein Gesamt-Timeout wird vom Aufrufer über
+    ``async with asyncio.timeout(...)`` erzwungen.
     """
-    deadline = (time.monotonic() + timeout) if timeout is not None else None
     rapid_failures = 0
-    stalled_wait_fut: Optional[asyncio.Future] = None
-    stalled_wait_started = 0.0
-    stalled_slice_timeout = 0.0
+    active_wait_fut: Optional[asyncio.Future] = None
 
     try:
         while True:
-            if stalled_wait_fut is not None:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError()
-                    poll_wait = min(PROXY_STREAM_POLL_INTERVAL_SECONDS, remaining)
-                else:
-                    poll_wait = PROXY_STREAM_POLL_INTERVAL_SECONDS
-
-                done, _ = await asyncio.wait({stalled_wait_fut}, timeout=poll_wait)
-                if stalled_wait_fut not in done:
-                    exited = await _reload_if_exited(container, deadline)
-                    if exited is not None:
-                        return exited
-                    continue
-
-                wait_fut = stalled_wait_fut
-                slice_started = stalled_wait_started
-                slice_timeout = stalled_slice_timeout
-                stalled_wait_fut = None
-            else:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError()
-                    slice_timeout = min(remaining, CONTAINER_WAIT_SLICE_SECONDS)
-                    wait_budget = min(remaining, slice_timeout + CONTAINER_WAIT_BUFFER_SECONDS)
-                else:
-                    slice_timeout = CONTAINER_WAIT_SLICE_SECONDS
-                    wait_budget = slice_timeout + CONTAINER_WAIT_BUFFER_SECONDS
-
-                slice_started = time.monotonic()
-                wait_fut = asyncio.ensure_future(
-                    stream_pool.run(lambda s=slice_timeout: container.wait(timeout=s))
-                )
-                done, _ = await asyncio.wait({wait_fut}, timeout=wait_budget)
-                if wait_fut not in done:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        _silence_abandoned_future(wait_fut)
-                        raise asyncio.TimeoutError()
-                    logger.warning(
-                        "Run %s: container.wait() hat den Buffer-Timeout überschritten – "
-                        "wechsle auf reload-Polling, bis der laufende Worker zurückkehrt",
-                        run_id,
-                    )
-                    stalled_wait_fut = wait_fut
-                    stalled_wait_started = slice_started
-                    stalled_slice_timeout = slice_timeout
-                    continue
+            wait_fut, slice_started, slice_timeout, finished = await _start_wait_slice(
+                container, run_id
+            )
+            active_wait_fut = wait_fut
+            if not finished:
+                exited = await _poll_stalled_wait_until_done(wait_fut, container)
+                if exited is not None:
+                    return exited
+            active_wait_fut = None
 
             try:
                 return wait_fut.result()
             except _WAIT_TRANSIENT_ERRORS as wait_exc:
                 elapsed = time.monotonic() - slice_started
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise asyncio.TimeoutError() from wait_exc
-
-                if _is_expected_wait_slice_timeout(wait_exc, elapsed, slice_timeout) or (
-                    elapsed >= PROXY_STREAM_STABLE_SECONDS
-                ):
-                    rapid_failures = 0
-                else:
-                    rapid_failures += 1
-                    logger.warning(
-                        "Run %s: container.wait() früh abgebrochen (%s, nach %.1fs, Versuch %d/%d)",
-                        run_id,
-                        wait_exc,
-                        elapsed,
-                        rapid_failures,
-                        PROXY_STREAM_MAX_RAPID_FAILURES,
-                    )
-                    if rapid_failures >= PROXY_STREAM_MAX_RAPID_FAILURES:
-                        raise
-
-                exited = await _reload_if_exited(container, deadline)
+                exited, rapid_failures = await _handle_wait_transient_error(
+                    wait_exc, run_id, elapsed, slice_timeout, rapid_failures, container
+                )
                 if exited is not None:
                     return exited
-
-                if rapid_failures > 0:
-                    backoff = PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise asyncio.TimeoutError() from wait_exc
-                        backoff = min(backoff, remaining)
-                    await asyncio.sleep(backoff)
     finally:
-        if stalled_wait_fut is not None and not stalled_wait_fut.done():
-            _silence_abandoned_future(stalled_wait_fut)
+        _silence_if_pending(active_wait_fut)
 
 
 async def _get_uv_version(container: docker.models.containers.Container) -> Optional[str]:
@@ -2625,7 +2622,9 @@ async def reconcile_zombie_containers(session: Session) -> None:
 
                     # Eigene DB-Session in _re_attach_container, da der Aufrufer
                     # (startup.zombie_reconcile) seine Session nach Return schließt.
-                    asyncio.create_task(_re_attach_container(run_id, container))
+                    reattach_task = asyncio.create_task(_re_attach_container(run_id, container))
+                    _reattach_tasks.add(reattach_task)
+                    reattach_task.add_done_callback(_reattach_tasks.discard)
             
             elif container_status in ["exited", "stopped"]:
                 # Container beendet, aber Run ist noch RUNNING in DB
@@ -2748,7 +2747,7 @@ async def _re_attach_container(
             session.commit()
         
         # Container-Wait in Slices (< HAProxy 10m-Timeout)
-        exit_code = await _wait_for_container(container, run_id, timeout=None)
+        exit_code = await _wait_for_container(container, run_id)
         
         # Tasks beenden – wie im normalen Run-Pfad mit begrenztem Warten und
         # Nachlesen der letzten Logzeilen. Ohne das schneidet das Entfernen des
