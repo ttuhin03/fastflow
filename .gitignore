@@ -249,3 +249,5 @@ design-reference/
 Thumbs.db
 
 **requirements.txt.lock
+.vscode/settings.json
+data/*

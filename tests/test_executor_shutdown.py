@@ -321,7 +321,7 @@ async def test_re_attach_releases_its_streams_when_the_wait_fails(
     class _ExplodingContainer:
         id = "0123456789ab"
 
-        def wait(self):
+        def wait(self, timeout=None):
             # Kurz blockieren wie ein echtes container.wait(): die Streams
             # laufen dann bereits, wenn die Verbindung abreisst.
             time.sleep(0.05)
@@ -413,7 +413,7 @@ async def test_re_attach_finalizes_streams_before_removing_the_container(
     class _ExitedContainer:
         id = "0123456789ab"
 
-        def wait(self):
+        def wait(self, timeout=None):
             return {"StatusCode": 0}
 
     monkeypatch.setattr(executor_core, "get_pipeline", lambda name: _FakePipeline())
@@ -433,3 +433,111 @@ async def test_re_attach_finalizes_streams_before_removing_the_container(
     )
     test_session.refresh(run)
     assert run.status == RunStatus.SUCCESS
+
+
+async def test_reconcile_reattaches_already_running_untracked_container(
+    test_session, tracked_containers, monkeypatch
+):
+    """
+    Nach einem Orchestrator-Neustart steht der Run in der DB bereits auf
+    RUNNING, fehlt aber in _running_containers. reconcile_zombie_containers
+    muss sich trotzdem wieder anhängen (und das idempotent, nicht doppelt).
+    """
+    run = _running_run(test_session, "already-running")
+
+    class _RunningContainer:
+        id = "abcdef123456"
+        status = "running"
+        labels = {"fastflow-run-id": str(run.id)}
+
+    container = _RunningContainer()
+
+    class _FakeDockerClient:
+        class containers:
+            @staticmethod
+            def list(filters=None, all=True):
+                return [container]
+
+    reattach_calls = []
+
+    async def _fake_reattach(rid, cont, session=None):
+        reattach_calls.append((rid, cont, session))
+
+    monkeypatch.setattr(executor_core, "_get_docker_client", lambda: _FakeDockerClient())
+    monkeypatch.setattr(executor_core, "_re_attach_container", _fake_reattach)
+
+    await executor_core.reconcile_zombie_containers(test_session)
+    await asyncio.sleep(0)
+
+    assert run.id in tracked_containers
+    assert reattach_calls == [(run.id, container, None)]
+
+    # Zweiter Aufruf darf keinen zweiten Re-Attach starten
+    await executor_core.reconcile_zombie_containers(test_session)
+    await asyncio.sleep(0)
+    assert len(reattach_calls) == 1
+
+
+async def test_re_attach_opens_and_closes_own_session_when_none_passed(
+    test_session, tracked_containers, monkeypatch
+):
+    """
+    startup.zombie_reconcile schließt seine Session direkt nach Return.
+    _re_attach_container muss bei session=None eine eigene Session holen und
+    im finally wieder schließen.
+    """
+    run = _running_run(test_session, "own-session")
+    closed = []
+
+    class _SessionProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def close(self):
+            closed.append(True)
+
+    def _fake_get_session():
+        yield _SessionProxy(test_session)
+
+    class _FakePipeline:
+        class metadata:
+            cpu_soft_limit = None
+            mem_soft_limit = None
+
+    async def _never_ending(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    async def _noop_finalize(log_task, metrics_task, *args, **kwargs):
+        log_task.cancel()
+        metrics_task.cancel()
+        await asyncio.gather(log_task, metrics_task, return_exceptions=True)
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    class _ExitedContainer:
+        id = "0123456789ab"
+
+        def wait(self, timeout=None):
+            return {"StatusCode": 0}
+
+    monkeypatch.setattr(executor_core, "get_session", _fake_get_session)
+    monkeypatch.setattr(executor_core, "get_pipeline", lambda name: _FakePipeline())
+    monkeypatch.setattr(executor_core, "_stream_logs", _never_ending)
+    monkeypatch.setattr(executor_core, "_monitor_metrics", _never_ending)
+    monkeypatch.setattr(executor_core, "_finalize_run_streams", _noop_finalize)
+    monkeypatch.setattr(executor_core, "_remove_container", _noop)
+    monkeypatch.setattr(executor_core, "_update_pipeline_stats", _noop)
+
+    await asyncio.wait_for(
+        executor_core._re_attach_container(run.id, _ExitedContainer()),
+        timeout=10,
+    )
+
+    assert closed == [True], "Eigene Session wurde nicht geschlossen"
+    test_session.refresh(run)
+    assert run.status == RunStatus.SUCCESS
+
