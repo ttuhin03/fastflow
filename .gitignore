@@ -247,3 +247,5 @@ design-reference/
 .local/
 .DS_Store
 Thumbs.db
+
+**requirements.txt.lock
