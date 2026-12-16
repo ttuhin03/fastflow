@@ -28,19 +28,22 @@ Architektur:
 
 import asyncio
 import json
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import logging
 import os
+import re
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, List, Any, AsyncGenerator
+from typing import Dict, Optional, List, Any, AsyncGenerator, Tuple
 from uuid import UUID, uuid4
 
 import docker
 from docker.errors import DockerException, APIError, ImageNotFound, NotFound
+import requests.exceptions
 from sqlalchemy import text
 from sqlmodel import Session, select, update
+import urllib3.exceptions
 
 from app.core.config import config
 from app.metrics_prometheus import track_run_started, track_run_finished
@@ -113,6 +116,29 @@ STREAM_FLUSH_GRACE_SECONDS = 0.5
 # Begrenztes Warten auf das Ende der Stream-Tasks nach ihrem Abbruch
 LOG_TASK_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 METRICS_TASK_SHUTDOWN_TIMEOUT_SECONDS = 1.0
+
+# Slice-Größe für container.wait(): unterhalb von HAProxys 10m-Idle-Timeout in
+# tecnativa/docker-socket-proxy, damit langlaufende Runs nicht bei 600s mit
+# ChunkedEncodingError("Response ended prematurely") abbrechen.
+CONTAINER_WAIT_SLICE_SECONDS = 300.0
+CONTAINER_WAIT_BUFFER_SECONDS = 10.0
+# Verbindungen, die mindestens so lange offen blieben, gelten als gesunde
+# Idle-Disconnects (z. B. HAProxy-Timeout) und zählen nicht als Rapid-Failure.
+PROXY_STREAM_STABLE_SECONDS = 60.0
+PROXY_STREAM_MAX_RAPID_FAILURES = 5
+PROXY_STREAM_BACKOFF_BASE_SECONDS = 1.0
+PROXY_STREAM_POLL_INTERVAL_SECONDS = 2.0
+
+_DOCKER_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$"
+)
+
+_WAIT_TRANSIENT_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ConnectionError,
+    urllib3.exceptions.ProtocolError,
+)
 
 # Marker für setup_duration: wird vor main.py ausgegeben, in Logs/SSE herausgefiltert
 SETUP_READY_MARKER = "FASTFLOW_SETUP_READY"
@@ -906,30 +932,15 @@ async def _run_container_task(
         # Pipeline- oder Schedule-spezifisches Timeout
         timeout = effective_timeout or config.CONTAINER_TIMEOUT
         
-        # Container-Wait mit Timeout
+        # Container-Wait in Slices (< HAProxy 10m-Timeout) mit optionalem Gesamt-Timeout
         if timeout:
-            # container.wait(timeout=...) wirft bei Ablauf requests.exceptions.ReadTimeout
-            # (bzw. ConnectionError mit ReadTimeoutError) — nicht asyncio.TimeoutError.
-            import requests.exceptions
             try:
-                exit_code = await asyncio.wait_for(
-                    stream_pool.run(lambda: container.wait(timeout=timeout)),
-                    timeout=timeout + 10  # Buffer für Timeout
-                )
-            except (asyncio.TimeoutError, requests.exceptions.Timeout, requests.exceptions.ConnectionError) as timeout_exc:
+                exit_code = await _wait_for_container(container, run_id, timeout=timeout)
+            except asyncio.TimeoutError as timeout_exc:
                 # Timeout erreicht, Container killen
                 logger.warning(
                     f"Container-Timeout erreicht für Run {run_id} ({timeout_exc.__class__.__name__}), kille Container"
                 )
-                if isinstance(timeout_exc, asyncio.TimeoutError):
-                    # asyncio.wait_for bricht nur das Future ab: der Worker bleibt
-                    # belegt, bis container.wait() aus seinem eigenen Read-Timeout
-                    # zurückkehrt. Sichtbar machen statt still Kapazität verlieren.
-                    logger.warning(
-                        "Run %s: container.wait() hat den Buffer-Timeout überschritten – "
-                        "ein Stream-Pool-Worker bleibt belegt, bis der Docker-Call zurückkehrt",
-                        run_id,
-                    )
                 try:
                     # Control-Pool: der Kill muss auch durchkommen, wenn alle
                     # Stream-Worker belegt sind. shield, damit ein Abbruch des
@@ -940,8 +951,8 @@ async def _run_container_task(
                     logger.warning(f"Container-Kill nach Timeout fehlgeschlagen für Run {run_id}: {kill_err}")
                 exit_code = {"StatusCode": -1}  # Timeout-Exit-Code
         else:
-            # Kein Timeout, warte auf natürliches Ende
-            exit_code = await stream_pool.run(container.wait)
+            # Kein Gesamt-Timeout, aber weiterhin in Slices warten (HAProxy-Idle-Timeout)
+            exit_code = await _wait_for_container(container, run_id, timeout=None)
         
         # Streaming beenden und die letzten Logzeilen retten, bevor der
         # Container entfernt wird
@@ -1483,6 +1494,169 @@ async def _remove_container(
             await asyncio.sleep(CONTAINER_REMOVE_RETRY_DELAY_SECONDS * attempt)
 
 
+def _extract_exit_code_if_finished(
+    container: docker.models.containers.Container,
+) -> Optional[Dict[str, Any]]:
+    status = getattr(container, "status", None)
+    if status in ("exited", "dead"):
+        attrs = getattr(container, "attrs", None)
+        state = attrs.get("State", {}) if isinstance(attrs, dict) else {}
+        return {"StatusCode": state.get("ExitCode", -1)}
+    return None
+
+
+async def _reload_if_exited(
+    container: docker.models.containers.Container,
+    deadline: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    coro = control_pool.run(container.reload)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            coro.close()
+            raise asyncio.TimeoutError()
+        await asyncio.wait_for(coro, timeout=remaining)
+    else:
+        await coro
+    return _extract_exit_code_if_finished(container)
+
+
+def _is_expected_wait_slice_timeout(
+    exc: BaseException,
+    elapsed: float,
+    slice_timeout: float,
+) -> bool:
+    if isinstance(exc, requests.exceptions.Timeout):
+        return elapsed >= slice_timeout * 0.8
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        msg = str(exc).lower()
+        if "read timed out" in msg or "readtimeouterror" in msg:
+            return elapsed >= slice_timeout * 0.8
+    return False
+
+
+def _silence_abandoned_future(fut: asyncio.Future) -> None:
+    def _consume(done_fut: asyncio.Future) -> None:
+        if not done_fut.cancelled():
+            done_fut.exception()
+
+    fut.add_done_callback(_consume)
+
+
+async def _wait_for_container(
+    container: docker.models.containers.Container,
+    run_id: UUID,
+    timeout: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Wartet in begrenzten Slices auf das Ende eines Containers.
+
+    ``tecnativa/docker-socket-proxy`` schließt ruhende HTTP-Verbindungen nach
+    10 Minuten (HAProxy ``timeout client/server 10m``) mit
+    ``ChunkedEncodingError("Response ended prematurely")``. Durch Slices unter
+    10 Minuten und Status-Check via ``container.reload()`` überleben langlaufende
+    Pipelines (mit und ohne Gesamt-Timeout) den Proxy-Timeout, ohne dass echte
+    Daemon-Ausfälle oder ``stream_pool``-Leaks maskiert werden.
+    """
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    rapid_failures = 0
+    stalled_wait_fut: Optional[asyncio.Future] = None
+    stalled_wait_started = 0.0
+    stalled_slice_timeout = 0.0
+
+    try:
+        while True:
+            if stalled_wait_fut is not None:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
+                    poll_wait = min(PROXY_STREAM_POLL_INTERVAL_SECONDS, remaining)
+                else:
+                    poll_wait = PROXY_STREAM_POLL_INTERVAL_SECONDS
+
+                done, _ = await asyncio.wait({stalled_wait_fut}, timeout=poll_wait)
+                if stalled_wait_fut not in done:
+                    exited = await _reload_if_exited(container, deadline)
+                    if exited is not None:
+                        return exited
+                    continue
+
+                wait_fut = stalled_wait_fut
+                slice_started = stalled_wait_started
+                slice_timeout = stalled_slice_timeout
+                stalled_wait_fut = None
+            else:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
+                    slice_timeout = min(remaining, CONTAINER_WAIT_SLICE_SECONDS)
+                    wait_budget = min(remaining, slice_timeout + CONTAINER_WAIT_BUFFER_SECONDS)
+                else:
+                    slice_timeout = CONTAINER_WAIT_SLICE_SECONDS
+                    wait_budget = slice_timeout + CONTAINER_WAIT_BUFFER_SECONDS
+
+                slice_started = time.monotonic()
+                wait_fut = asyncio.ensure_future(
+                    stream_pool.run(lambda s=slice_timeout: container.wait(timeout=s))
+                )
+                done, _ = await asyncio.wait({wait_fut}, timeout=wait_budget)
+                if wait_fut not in done:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        _silence_abandoned_future(wait_fut)
+                        raise asyncio.TimeoutError()
+                    logger.warning(
+                        "Run %s: container.wait() hat den Buffer-Timeout überschritten – "
+                        "wechsle auf reload-Polling, bis der laufende Worker zurückkehrt",
+                        run_id,
+                    )
+                    stalled_wait_fut = wait_fut
+                    stalled_wait_started = slice_started
+                    stalled_slice_timeout = slice_timeout
+                    continue
+
+            try:
+                return wait_fut.result()
+            except _WAIT_TRANSIENT_ERRORS as wait_exc:
+                elapsed = time.monotonic() - slice_started
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError() from wait_exc
+
+                if _is_expected_wait_slice_timeout(wait_exc, elapsed, slice_timeout) or (
+                    elapsed >= PROXY_STREAM_STABLE_SECONDS
+                ):
+                    rapid_failures = 0
+                else:
+                    rapid_failures += 1
+                    logger.warning(
+                        "Run %s: container.wait() früh abgebrochen (%s, nach %.1fs, Versuch %d/%d)",
+                        run_id,
+                        wait_exc,
+                        elapsed,
+                        rapid_failures,
+                        PROXY_STREAM_MAX_RAPID_FAILURES,
+                    )
+                    if rapid_failures >= PROXY_STREAM_MAX_RAPID_FAILURES:
+                        raise
+
+                exited = await _reload_if_exited(container, deadline)
+                if exited is not None:
+                    return exited
+
+                if rapid_failures > 0:
+                    backoff = PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError() from wait_exc
+                        backoff = min(backoff, remaining)
+                    await asyncio.sleep(backoff)
+    finally:
+        if stalled_wait_fut is not None and not stalled_wait_fut.done():
+            _silence_abandoned_future(stalled_wait_fut)
+
+
 async def _get_uv_version(container: docker.models.containers.Container) -> Optional[str]:
     """
     Ermittelt die UV-Version aus dem Container.
@@ -1542,6 +1716,16 @@ def _cell_line_to_readable_log(line: str) -> Optional[str]:
     return None
 
 
+def _split_docker_timestamp(raw_line: str) -> Tuple[Optional[str], Optional[int], str]:
+    """Trennt Dockers RFC3339Nano-Zeitstempel (timestamps=True) vom Log-Inhalt."""
+    ts_token, sep, rest = raw_line.partition(" ")
+    match = _DOCKER_TS_RE.match(ts_token)
+    if not match:
+        return None, None, raw_line
+    ts_sec = int(datetime.fromisoformat(f"{match.group(1)}{match.group(2)}").timestamp())
+    return ts_token, ts_sec, rest if sep else ""
+
+
 async def _stream_logs(
     container: docker.models.containers.Container,
     log_file_path: Path,
@@ -1551,6 +1735,10 @@ async def _stream_logs(
 ) -> None:
     """
     Streamt Logs aus Container und schreibt sie in Datei und Queue.
+
+    Verbindet sich nach Proxy-Idle-Disconnects (z. B. HAProxy 10m-Timeout bei
+    stillen Containern) automatisch mit ``since=<last_ts_sec>`` und
+    vorkommensgenauer Deduplizierung neu, solange der Container noch läuft.
     
     Args:
         container: Docker-Container-Objekt
@@ -1564,17 +1752,20 @@ async def _stream_logs(
     # Zellen-Logs gebündelt schreiben statt pro Zeile (siehe app.executor.cell_logs).
     cell_buffer = CellLogBuffer(run_id)
     cell_buffer.start()
+    log_stream = None
+
+    def _close_stream(stream_obj: Any) -> None:
+        if stream_obj is None:
+            return
+        try:
+            if hasattr(stream_obj, "close"):
+                stream_obj.close()
+        except Exception:
+            pass
 
     try:
         logger.info(f"Starte Log-Streaming für Run {run_id}, Container: {container.id}")
-        
-        # Log-Stream aus Container abrufen
-        log_stream = await control_pool.run(
-            lambda: container.logs(stream=True, follow=True, stdout=True, stderr=True)
-        )
-        
-        logger.debug(f"Log-Stream für Run {run_id} erstellt")
-        
+
         # Datei-Handle öffnen (asynchron, append-Modus falls Datei bereits existiert)
         # Verwende "a" (append) statt "w" (write), damit vorhandene Inhalte nicht überschrieben werden
         async with aiofiles.open(log_file_path, "a", encoding="utf-8") as log_file:
@@ -1583,133 +1774,244 @@ async def _stream_logs(
             last_flush = time.monotonic()
             first_log_received = False
             should_break = False
-            
-            # Puffer für unvollständige Zeilen (falls Chunks mitten in Zeilen enden)
-            line_buffer = b""
-            
-            async for log_chunk in _iter_log_stream(log_stream):
-                # Prüfe ob wir abbrechen sollen
+
+            # Cursor für verlust- und duplikatfreies Reconnect via Docker-Timestamps
+            last_ts_sec: Optional[int] = None
+            seen_at_last_sec: Counter[Tuple[str, str]] = Counter()
+            pending_skip: Counter[Tuple[str, str]] = Counter()
+            reconnect_since: Optional[int] = None
+            rapid_failures = 0
+
+            async def _process_line(raw_bytes: bytes) -> None:
+                nonlocal line_count, last_size_check, last_flush
+                nonlocal first_log_received, should_break
+                nonlocal last_ts_sec, seen_at_last_sec, pending_skip
+
+                try:
+                    decoded = raw_bytes.decode("utf-8").rstrip("\r\n")
+                except UnicodeDecodeError:
+                    decoded = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+
+                ts_token, ts_sec, payload = _split_docker_timestamp(decoded)
+                if ts_sec is not None and ts_token is not None:
+                    if last_ts_sec is not None and ts_sec < last_ts_sec:
+                        return
+                    key = (ts_token, payload)
+                    if ts_sec == last_ts_sec:
+                        if pending_skip[key] > 0:
+                            pending_skip[key] -= 1
+                            return
+                        seen_at_last_sec[key] += 1
+                    else:
+                        last_ts_sec = ts_sec
+                        seen_at_last_sec = Counter({key: 1})
+                        pending_skip.clear()
+
+                log_line = payload.rstrip()
+
+                # Docker JSON-Log-Format verarbeiten (falls verwendet)
+                if log_line.startswith("{"):
+                    try:
+                        log_json = json.loads(log_line)
+                        log_line = log_json.get("log", log_line).rstrip()
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+
+                if not log_line:
+                    return
+
+                # SETUP_READY_MARKER: nur für setup_duration, nicht in Log/SSE
+                if log_line.strip() == SETUP_READY_MARKER:
+                    if first_log_event is not None:
+                        first_log_event.set()
+                    return
+
+                is_cell_protocol = (
+                    log_line.startswith(PREFIX_CELL_START)
+                    or log_line.startswith(PREFIX_CELL_END)
+                    or log_line.startswith(PREFIX_CELL_OUTPUT)
+                )
+                if is_cell_protocol:
+                    await cell_buffer.handle_line(log_line)
+                    line_to_write = _cell_line_to_readable_log(log_line)
+                    if line_to_write is None:
+                        return
+                else:
+                    line_to_write = log_line
+
+                if not first_log_received:
+                    logger.info(f"Erste Log-Zeile für Run {run_id} empfangen: {line_to_write[:100]}")
+                    first_log_received = True
+
+                timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                log_line_with_timestamp = f"[{timestamp}] {line_to_write}"
+
+                # In Datei schreiben (asynchron). Geflusht wird zeitgetaktet,
+                # nicht pro Zeile — siehe LOG_FILE_FLUSH_INTERVAL_SECONDS.
+                await log_file.write(log_line_with_timestamp + "\n")
+                jetzt = time.monotonic()
+                if jetzt - last_flush >= LOG_FILE_FLUSH_INTERVAL_SECONDS:
+                    await log_file.flush()
+                    last_flush = jetzt
+
+                # In Queue für SSE-Streaming (mit Zeitstempel)
+                try:
+                    log_queue.put_nowait(log_line_with_timestamp)
+                except asyncio.QueueFull:
+                    try:
+                        log_queue.get_nowait()
+                        log_queue.put_nowait(log_line_with_timestamp)
+                    except asyncio.QueueEmpty:
+                        pass
+
+                line_count += 1
+
+                # Log-Spam-Schutz: Dateigröße prüfen (alle 1000 Zeilen oder alle 10 Sekunden)
+                if line_count % 1000 == 0 or (time.time() - last_size_check) > 10:
+                    last_size_check = time.time()
+                    if config.LOG_MAX_SIZE_MB:
+                        file_size_mb = log_file_path.stat().st_size / (1024 * 1024)
+                        if file_size_mb > config.LOG_MAX_SIZE_MB:
+                            logger.warning(
+                                f"Log-Datei für Run {run_id} überschreitet "
+                                f"LOG_MAX_SIZE_MB ({config.LOG_MAX_SIZE_MB} MB): {file_size_mb:.2f} MB"
+                            )
+                            should_break = True
+
+            while not should_break:
+                stream_started = time.monotonic()
+                chunks_received = 0
+                line_buffer = b""
+                stream_error: Optional[Exception] = None
+
+                try:
+                    log_kwargs: Dict[str, Any] = {
+                        "stream": True,
+                        "follow": True,
+                        "stdout": True,
+                        "stderr": True,
+                        "timestamps": True,
+                    }
+                    if reconnect_since is not None:
+                        log_kwargs["since"] = reconnect_since
+                    log_stream = await control_pool.run(
+                        lambda kw=log_kwargs: container.logs(**kw)
+                    )
+                    logger.debug(f"Log-Stream für Run {run_id} erstellt")
+
+                    async for log_chunk in _iter_log_stream(log_stream):
+                        chunks_received += 1
+                        if should_break:
+                            break
+                        line_buffer += log_chunk
+                        while b"\n" in line_buffer:
+                            if should_break:
+                                break
+                            line_part, line_buffer = line_buffer.split(b"\n", 1)
+                            await _process_line(line_part)
+                except NotFound:
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    stream_error = exc
+                finally:
+                    _close_stream(log_stream)
+                    log_stream = None
+
                 if should_break:
                     break
-                
-                # Füge Chunk zum Buffer hinzu
-                line_buffer += log_chunk
-                
-                # Verarbeite vollständige Zeilen (getrennt durch \n)
-                while b"\n" in line_buffer:
-                    if should_break:
-                        break
-                    
-                    line_part, line_buffer = line_buffer.split(b"\n", 1)
-                    
-                    # Log-Zeile dekodieren
-                    try:
-                        log_line = line_part.decode("utf-8").rstrip()
-                    except UnicodeDecodeError:
-                        log_line = line_part.decode("utf-8", errors="replace").rstrip()
-                    
-                    # Docker JSON-Log-Format verarbeiten (falls verwendet)
-                    # Docker kann Logs im JSON-Format ausgeben: {"log":"...","stream":"stdout","time":"..."}
-                    if log_line.startswith("{"):
-                        try:
-                            log_json = json.loads(log_line)
-                            log_line = log_json.get("log", log_line).rstrip()
-                        except (json.JSONDecodeError, AttributeError):
-                            # Kein JSON, verwende direkt
-                            pass
-                    
-                    # Nur schreiben wenn Zeile nicht leer ist
-                    if log_line:
-                        # SETUP_READY_MARKER: nur für setup_duration, nicht in Log/SSE
-                        if log_line.strip() == SETUP_READY_MARKER:
-                            if first_log_event is not None:
-                                first_log_event.set()
-                            continue
-                        is_cell_protocol = (
-                            log_line.startswith(PREFIX_CELL_START)
-                            or log_line.startswith(PREFIX_CELL_END)
-                            or log_line.startswith(PREFIX_CELL_OUTPUT)
-                        )
-                        if is_cell_protocol:
-                            # Puffert Ausgaben und schreibt gebündelt; Statuswechsel
-                            # gehen sofort raus. Die Datenbankzugriffe laufen im
-                            # Stream-Pool, also zwischen zwei next()-Aufrufen dieses
-                            # Runs, und belegen keinen zusätzlichen Worker.
-                            await cell_buffer.handle_line(log_line)
-                            # Lesbare Zeile für Log/SSE (Retries etc.); OUTPUT nicht doppelt ausgeben
-                            line_to_write = _cell_line_to_readable_log(log_line)
-                            if line_to_write is None:
-                                continue  # z. B. CELL_OUTPUT – kein Eintrag in Log (Inhalt in Zellen-UI)
-                        else:
-                            line_to_write = log_line
-                        if not first_log_received:
-                            logger.info(f"Erste Log-Zeile für Run {run_id} empfangen: {line_to_write[:100]}")
-                            first_log_received = True
-                        
-                        # Zeitstempel hinzufügen (Format: YYYY-MM-DD HH:MM:SS.mmm)
-                        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                        log_line_with_timestamp = f"[{timestamp}] {line_to_write}"
-                        
-                        # In Datei schreiben (asynchron). Geflusht wird zeitgetaktet,
-                        # nicht pro Zeile — siehe LOG_FILE_FLUSH_INTERVAL_SECONDS.
-                        await log_file.write(log_line_with_timestamp + "\n")
-                        jetzt = time.monotonic()
-                        if jetzt - last_flush >= LOG_FILE_FLUSH_INTERVAL_SECONDS:
-                            await log_file.flush()
-                            last_flush = jetzt
-                        
-                        # In Queue für SSE-Streaming (mit Zeitstempel)
-                        try:
-                            log_queue.put_nowait(log_line_with_timestamp)
-                        except asyncio.QueueFull:
-                            try:
-                                log_queue.get_nowait()
-                                log_queue.put_nowait(log_line_with_timestamp)
-                            except asyncio.QueueEmpty:
-                                pass
-                        
-                        line_count += 1
-                        
-                        # Log-Spam-Schutz: Dateigröße prüfen (alle 1000 Zeilen oder alle 10 Sekunden)
-                        if line_count % 1000 == 0 or (time.time() - last_size_check) > 10:
-                            last_size_check = time.time()
-                            
-                            if config.LOG_MAX_SIZE_MB:
-                                file_size_mb = log_file_path.stat().st_size / (1024 * 1024)
-                                if file_size_mb > config.LOG_MAX_SIZE_MB:
-                                    logger.warning(
-                                        f"Log-Datei für Run {run_id} überschreitet "
-                                        f"LOG_MAX_SIZE_MB ({config.LOG_MAX_SIZE_MB} MB): {file_size_mb:.2f} MB"
-                                    )
-                                    # Stream kappen (keine weiteren Logs schreiben)
-                                    should_break = True
-                                    break
-            
-            # Verarbeite verbleibenden Buffer am Ende (letzte unvollständige Zeile)
-            if line_buffer and not should_break:
+
+                if stream_error is None:
+                    # Reguläres EOF (Container beendet): verbleibenden Buffer verarbeiten
+                    if line_buffer:
+                        await _process_line(line_buffer)
+                    break
+
+                # Stream wurde durch Fehler unterbrochen (z. B. HAProxy 10m-Idle-Timeout):
+                # unvollständige Zeile verwerfen, da sie ab last_ts_sec sauber neu gelesen wird.
+                elapsed = time.monotonic() - stream_started
+                if chunks_received > 0 or elapsed >= PROXY_STREAM_STABLE_SECONDS:
+                    rapid_failures = 0
+                else:
+                    rapid_failures += 1
+
+                logger.warning(
+                    "Log-Stream für Run %s unterbrochen (%s, nach %.1fs, Chunks=%d) – prüfe Container-Status",
+                    run_id,
+                    stream_error,
+                    elapsed,
+                    chunks_received,
+                )
+
                 try:
-                    log_line = line_buffer.decode("utf-8").rstrip()
-                except UnicodeDecodeError:
-                    log_line = line_buffer.decode("utf-8", errors="replace").rstrip()
-                
-                if log_line:
-                    if log_line.strip() == SETUP_READY_MARKER:
-                        if first_log_event is not None:
-                            first_log_event.set()
-                    else:
-                        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                        log_line_with_timestamp = f"[{timestamp}] {log_line}"
-                        await log_file.write(log_line_with_timestamp + "\n")
-                        await log_file.flush()
-                        try:
-                            log_queue.put_nowait(log_line_with_timestamp)
-                        except asyncio.QueueFull:
-                            try:
-                                log_queue.get_nowait()
-                                log_queue.put_nowait(log_line_with_timestamp)
-                            except asyncio.QueueEmpty:
-                                pass
-                        line_count += 1
+                    await control_pool.run(container.reload)
+                except NotFound:
+                    break
+                except Exception as reload_err:
+                    rapid_failures += 1
+                    logger.warning(
+                        "Container-Reload nach Log-Stream-Abbruch fehlgeschlagen für Run %s (%d/%d): %s",
+                        run_id,
+                        rapid_failures,
+                        PROXY_STREAM_MAX_RAPID_FAILURES,
+                        reload_err,
+                    )
+                    if rapid_failures >= PROXY_STREAM_MAX_RAPID_FAILURES:
+                        break
+                    await asyncio.sleep(
+                        PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
+                    )
+                    reconnect_since = last_ts_sec
+                    pending_skip = Counter(seen_at_last_sec)
+                    continue
+
+                status = getattr(container, "status", None)
+                if status in ("running", "restarting", "created"):
+                    if rapid_failures >= PROXY_STREAM_MAX_RAPID_FAILURES:
+                        logger.warning(
+                            "Log-Stream für Run %s nach %d schnellen Fehlversuchen beendet",
+                            run_id,
+                            rapid_failures,
+                        )
+                        break
+                    if rapid_failures > 0:
+                        await asyncio.sleep(
+                            PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
+                        )
+                    reconnect_since = last_ts_sec
+                    pending_skip = Counter(seen_at_last_sec)
+                    continue
+
+                # Container hat sich zwischen Disconnect und Reload beendet:
+                # Lücke ab last_ts_sec einmalig nicht-folgend nachlesen.
+                try:
+                    drain_kwargs: Dict[str, Any] = {
+                        "stream": False,
+                        "follow": False,
+                        "stdout": True,
+                        "stderr": True,
+                        "timestamps": True,
+                    }
+                    if last_ts_sec is not None:
+                        drain_kwargs["since"] = last_ts_sec
+                    drain_bytes = await control_pool.run(
+                        lambda kw=drain_kwargs: container.logs(**kw)
+                    )
+                    if drain_bytes:
+                        pending_skip = Counter(seen_at_last_sec)
+                        for raw_part in drain_bytes.split(b"\n"):
+                            if should_break:
+                                break
+                            if raw_part:
+                                await _process_line(raw_part)
+                except Exception as drain_err:
+                    logger.debug(
+                        "Abschließendes Log-Nachlesen nach Stream-Abbruch fehlgeschlagen für Run %s: %s",
+                        run_id,
+                        drain_err,
+                    )
+                break
 
             # Der Stream ist zu Ende: das seit dem letzten Takt Geschriebene
             # sicher auf Platte bringen.
@@ -1735,12 +2037,7 @@ async def _stream_logs(
                 "Restliche Zellen-Logs für Run %s nicht geschrieben: %s", run_id, e
             )
 
-        # Stream explizit schließen
-        try:
-            if hasattr(log_stream, 'close'):
-                log_stream.close()
-        except Exception:
-            pass
+        _close_stream(log_stream)
 
 
 async def _iter_log_stream(stream):
@@ -1748,7 +2045,8 @@ async def _iter_log_stream(stream):
     Iterator für Docker-Log-Stream (asynchron).
     
     Liest kontinuierlich aus dem Docker-Log-Stream und gibt Chunks zurück.
-    Verwendet einen separaten Thread, um Blocking zu vermeiden.
+    Verwendet einen separaten Thread, um Blocking zu vermeiden. Stream-Fehler
+    werden weitergereicht, damit ``_stream_logs`` sauber neu verbinden kann.
     
     Args:
         stream: Docker-Log-Stream (Generator)
@@ -1758,28 +2056,12 @@ async def _iter_log_stream(stream):
     """
     while True:
         try:
-            # Lese Chunk im Executor (non-blocking)
             chunk = await stream_pool.run(lambda: next(stream, None))
             if chunk is None:
-                # Stream ist beendet
                 break
             yield chunk
         except StopIteration:
-            # Generator ist erschöpft
             break
-        except Exception as e:
-            logger.warning(f"Fehler beim Lesen aus Log-Stream: {e}")
-            # Warte kurz vor erneutem Versuch (falls temporärer Fehler)
-            await asyncio.sleep(0.1)
-            try:
-                # Versuche nochmal
-                chunk = await stream_pool.run(lambda: next(stream, None))
-                if chunk is None:
-                    break
-                yield chunk
-            except (StopIteration, Exception):
-                # Bei erneutem Fehler: beende Loop
-                break
 
 
 async def _monitor_metrics(
@@ -2327,23 +2609,23 @@ async def reconcile_zombie_containers(session: Session) -> None:
             container_status = container.status
             
             if container_status == "running":
-                # Container läuft noch, aber Run ist nicht RUNNING in DB
-                if run.status != RunStatus.RUNNING:
-                    logger.info(f"Re-attaching zu laufendem Container für Run {run_id}")
-                    # Status auf RUNNING setzen
-                    run.status = RunStatus.RUNNING
-                    session.add(run)
-                    session.commit()
-                    
-                    # Container in Tracking-Dictionary aufnehmen
-                    async with _concurrency_lock:
+                # Container läuft noch und wird vom aktuellen Orchestrator-Prozess
+                # noch nicht getrackt (auch wenn run.status in der DB bereits RUNNING ist).
+                async with _concurrency_lock:
+                    already_tracked = run_id in _running_containers
+                    if not already_tracked:
                         _running_containers[run_id] = container
-                    
-                    # Log-Streaming und Metrics-Monitoring wieder aufnehmen
-                    # (wird in separater Task gemacht)
-                    asyncio.create_task(
-                        _re_attach_container(run_id, container, session)
-                    )
+
+                if not already_tracked:
+                    logger.info(f"Re-attaching zu laufendem Container für Run {run_id}")
+                    if run.status != RunStatus.RUNNING:
+                        run.status = RunStatus.RUNNING
+                        session.add(run)
+                        session.commit()
+
+                    # Eigene DB-Session in _re_attach_container, da der Aufrufer
+                    # (startup.zombie_reconcile) seine Session nach Return schließt.
+                    asyncio.create_task(_re_attach_container(run_id, container))
             
             elif container_status in ["exited", "stopped"]:
                 # Container beendet, aber Run ist noch RUNNING in DB
@@ -2396,7 +2678,7 @@ async def reconcile_zombie_containers(session: Session) -> None:
 async def _re_attach_container(
     run_id: UUID,
     container: docker.models.containers.Container,
-    session: Session
+    session: Optional[Session] = None,
 ) -> None:
     """
     Re-attacht zu einem laufenden Container (nach Crash-Recovery).
@@ -2404,12 +2686,16 @@ async def _re_attach_container(
     Args:
         run_id: Run-ID
         container: Docker-Container-Objekt
-        session: SQLModel Session (vom Aufrufer übergeben)
+        session: Optionale SQLModel Session (None = eigene Session erzeugen & schließen)
     """
     # Vor dem try gebunden, damit der Fehlerpfad die Streams auch dann beenden
     # kann, wenn die Exception zwischen Task-Start und Finalisierung auftritt.
     log_task: Optional[asyncio.Task] = None
     metrics_task: Optional[asyncio.Task] = None
+    owns_session = session is None
+    if owns_session:
+        session_gen = get_session()
+        session = next(session_gen)
     try:
         run = session.get(PipelineRun, run_id)
         if not run:
@@ -2461,8 +2747,8 @@ async def _re_attach_container(
             session.add(run)
             session.commit()
         
-        # Container-Wait
-        exit_code = await stream_pool.run(container.wait)
+        # Container-Wait in Slices (< HAProxy 10m-Timeout)
+        exit_code = await _wait_for_container(container, run_id, timeout=None)
         
         # Tasks beenden – wie im normalen Run-Pfad mit begrenztem Warten und
         # Nachlesen der letzten Logzeilen. Ohne das schneidet das Entfernen des
@@ -2538,6 +2824,12 @@ async def _re_attach_container(
         # Status bleibt RUNNING: der Container läuft womöglich noch, und die
         # Zombie-Reconciliation beim nächsten Start hängt sich nur an solche
         # Runs wieder an bzw. schreibt beendete Container fort.
+    finally:
+        if owns_session and session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 async def check_container_health(run_id: UUID, session: Session) -> Dict[str, Any]:
