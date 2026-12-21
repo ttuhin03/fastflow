@@ -7,16 +7,16 @@ interface RunEnvSectionProps {
 
 /**
  * Zeigt Environment-Variablen und Parameter eines Runs.
- * Hinweis: Werte für Secrets können serverseitig redigiert werden (***).
+ * Hinweis: Werte für Secrets werden serverseitig redigiert (***).
  */
 export function RunEnvSection({ envVars, parameters }: RunEnvSectionProps) {
   const { t } = useTranslation()
   const hasEnv = Object.keys(envVars || {}).length > 0
   const hasParams = Object.keys(parameters || {}).length > 0
 
-  // Heuristic: redacted values (***) are secrets; everything else is plain
-  const kindOf = (value: string): 'secret' | 'plain' =>
-    /^\*+$/.test(value.trim()) || value.includes('***') ? 'secret' : 'plain'
+  // The API replaces secret values with exactly "***". Compare exactly, so plain
+  // values such as a "*" glob are not labeled as secrets.
+  const kindOf = (value: string): 'secret' | 'plain' => (value === '***' ? 'secret' : 'plain')
 
   return (
     <div className="env-container">

@@ -34,7 +34,8 @@ Stores each individual pipeline execution attempt.
 | `exit_code` | Integer | Container exit code (0 = success). |
 | `log_file` | String | Path to log file on the filesystem. |
 | `metrics_file` | String | Path to metrics file on the filesystem. |
-| `env_vars` | JSON | Set environment variables (masked in API responses). |
+| `env_vars` | JSON | Set environment variables (secret values are masked in API responses). |
+| `secret_env_keys` | JSON | (Optional) Keys in `env_vars` that hold secrets. `NULL` for runs created before this column existed; all their values are masked. |
 | `parameters` | JSON | Passed parameters. |
 | `uv_version` | String | Version of `uv` used. |
 | `setup_duration` | Float | Environment setup duration in seconds. |

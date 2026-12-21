@@ -29,6 +29,7 @@ from app.metrics_prometheus import track_run_finished, track_run_started
 from app.models import Pipeline, PipelineRun, RunStatus
 from app.services.pipeline_discovery import DiscoveredPipeline, get_pipeline
 from app.services.downstream_triggers import get_downstream_pipelines_to_trigger
+from app.services.run_env import secret_env_keys
 from app.resilience.retry_strategy import wait_for_retry
 
 # Notebook-Zellen-Protokoll und gepufferte Persistenz (geteilt mit dem Docker-Pfad)
@@ -564,6 +565,7 @@ async def run_container_task(
                         session=session,
                         triggered_by=f"{run.triggered_by}_retry",
                         run_config_id=run.run_config_id,
+                        inherited_secret_keys=secret_env_keys(run),
                     )
                     return
         if exit_code_value != 0 and run:

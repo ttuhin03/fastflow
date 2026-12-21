@@ -8,7 +8,7 @@ Dieses Modul verwaltet die Verschlüsselung und Speicherung von Secrets:
 """
 
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.config import config
@@ -150,6 +150,14 @@ def get_secrets_by_keys(session: Session, keys: List[str]) -> Dict[str, str]:
     statement = select(Secret).where(Secret.key.in_(keys))
     secrets = session.exec(statement).all()
     return _decrypt_secrets(secrets)
+
+
+def get_parameter_keys(session: Session, keys: List[str]) -> Set[str]:
+    """Teilmenge von ``keys``, die als Parameter (is_parameter=True) hinterlegt ist, also kein Secret."""
+    if not keys:
+        return set()
+    statement = select(Secret.key).where(Secret.key.in_(keys), Secret.is_parameter.is_(True))
+    return set(session.exec(statement).all())
 
 
 def _decrypt_secrets(secrets) -> Dict[str, str]:

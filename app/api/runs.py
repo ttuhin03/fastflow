@@ -19,20 +19,8 @@ from app.executor import cancel_run, check_container_health, run_pipeline
 from app.auth import get_current_user, require_write
 from app.schemas.runs import RunsResponse
 from app.services.audit import log_audit
+from app.services.run_env import masked_env_vars, secret_env_keys
 from app.middleware.rate_limiting import limiter
-
-_SAFE_ENV_PREFIX = "_fastflow_"
-
-
-def _mask_env_vars(env_vars: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
-    """Maskiert alle env_vars-Werte außer internen _fastflow_*-Metadaten."""
-    if not env_vars:
-        return env_vars
-    return {
-        k: v if k.startswith(_SAFE_ENV_PREFIX) else "***"
-        for k, v in env_vars.items()
-    }
-
 
 # Terminal-Statuses: Run kann nur in diesen Zuständen erneut gestartet werden (Retry)
 _RETRY_ALLOWED_STATUSES = {
@@ -271,7 +259,7 @@ def get_run_details(
         "exit_code": run.exit_code,
         "log_file": run.log_file,
         "metrics_file": run.metrics_file,
-        "env_vars": _mask_env_vars(run.env_vars),
+        "env_vars": masked_env_vars(run),
         "parameters": run.parameters,
         "uv_version": run.uv_version,
         "error_type": error_type,  # "pipeline_error" oder "infrastructure_error"
@@ -405,6 +393,7 @@ async def retry_run(
             session=session,
             triggered_by="manual",
             run_config_id=run.run_config_id,
+            inherited_secret_keys=secret_env_keys(run),
         )
         log_audit(
             session, "run_retry", "run", str(run_id),
