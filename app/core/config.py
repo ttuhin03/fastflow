@@ -41,6 +41,7 @@ class Config:
         UV_CACHE_DIR: Verzeichnis für UV-Package-Cache
         UV_PRE_HEAT: Automatisches Pre-Heating von Dependencies beim Git-Sync
         UV_ALLOW_SOURCE_BUILDS: sdist-Builds im Orchestrator zulassen (unsicher, Standard false)
+        FORWARD_UV_INDEX_ENV: UV-Index-Variablen inkl. Zugangsdaten an Worker weiterreichen (Standard false)
         UV_STORAGE_STATS: UV-Cache-/Python-Größen in /settings/storage ermitteln (teuer bei großem Cache)
         UV_CACHE_PRUNE: `uv cache prune` beim Start (bei knappem Platz) und periodisch
         UV_CACHE_PRUNE_MIN_FREE_GB: Schwelle, unter der beim Start geprunt wird
@@ -275,6 +276,20 @@ class Config:
     Nur aktivieren, wenn das Pipeline-Repository dasselbe Vertrauensniveau hat wie
     der Orchestrator selbst (z. B. Single-Tenant mit geschütztem Branch und
     Review-Pflicht).
+    """
+
+    FORWARD_UV_INDEX_ENV: bool = os.getenv("FORWARD_UV_INDEX_ENV", "false").lower() == "true"
+    """
+    Reicht die uv-Index-Konfiguration des Orchestrators an alle Worker-Container weiter.
+
+    Das Pre-Heating sieht UV_INDEX & Co. aus der .env ohnehin. Der Worker löst das
+    Lock-File aber selbst noch einmal gegen den Index auf und braucht dafür dieselben
+    URLs und Zugangsdaten. Mit true genügt die Angabe an einer Stelle, statt sie in
+    jeder pipeline.json zu wiederholen.
+
+    Weitergereicht werden nur die in worker_runtime.py aufgezählten Variablen, nie
+    das übrige Environment. Standard false, weil danach der Code *jeder* Pipeline die
+    Index-Zugangsdaten lesen kann — ein reines Lese-Token verwenden.
     """
 
     UV_CACHE_PRUNE: bool = os.getenv("UV_CACHE_PRUNE", "true").lower() == "true"

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from kubernetes import client
 
+from app.core.config import config
 from app.executor.worker_runtime import (
     DEFAULT_WORKER_TMPFS_SIZE,
     K8S_ORCHESTRATOR_UV_CACHE_DIR,
@@ -149,3 +150,47 @@ def test_pipeline_metadata_tmpfs_size():
     assert meta.tmpfs_size == "4g"
     assert meta.to_dict()["tmpfs_size"] == "4g"
     assert meta.schedules[0]["tmpfs_size"] == "8g"
+
+
+def _set_uv_index_env(monkeypatch):
+    monkeypatch.setenv("UV_INDEX", "internal=https://pypi.example.com/simple")
+    monkeypatch.setenv("UV_INDEX_INTERNAL_USERNAME", "reader")
+    monkeypatch.setenv("UV_INDEX_INTERNAL_PASSWORD", "token")
+    monkeypatch.setenv("UV_INDEX_STRATEGY", "unsafe-best-match")
+
+
+def test_uv_index_env_is_not_forwarded_by_default(monkeypatch):
+    _set_uv_index_env(monkeypatch)
+    monkeypatch.setattr(config, "FORWARD_UV_INDEX_ENV", False)
+
+    assert not [name for name in worker_base_env() if name.startswith("UV_INDEX")]
+
+
+def test_uv_index_env_forwarding_is_limited_to_index_settings(monkeypatch):
+    _set_uv_index_env(monkeypatch)
+    monkeypatch.setattr(config, "FORWARD_UV_INDEX_ENV", True)
+    monkeypatch.setenv("UV_EXTRA_INDEX_URL", "")
+    monkeypatch.setenv("UV_CACHE_DIR", "/app/data/uv_cache")
+    monkeypatch.setenv("UV_PUBLISH_TOKEN", "publish")
+    monkeypatch.setenv("ENCRYPTION_KEY", "geheim")
+
+    env = worker_base_env()
+
+    assert env["UV_INDEX"] == "internal=https://pypi.example.com/simple"
+    assert env["UV_INDEX_INTERNAL_USERNAME"] == "reader"
+    assert env["UV_INDEX_INTERNAL_PASSWORD"] == "token"
+    assert env["UV_INDEX_STRATEGY"] == "unsafe-best-match"
+    assert env["UV_CACHE_DIR"] == WORKER_UV_CACHE_DIR
+    assert "UV_EXTRA_INDEX_URL" not in env
+    assert "UV_PUBLISH_TOKEN" not in env
+    assert "ENCRYPTION_KEY" not in env
+
+
+def test_pipeline_env_overrides_forwarded_uv_index_env(monkeypatch):
+    _set_uv_index_env(monkeypatch)
+    monkeypatch.setattr(config, "FORWARD_UV_INDEX_ENV", True)
+
+    env = worker_base_env({"UV_INDEX_INTERNAL_PASSWORD": "pipeline-token"})
+
+    assert env["UV_INDEX_INTERNAL_PASSWORD"] == "pipeline-token"
+    assert env["UV_INDEX_INTERNAL_USERNAME"] == "reader"

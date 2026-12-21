@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, TypedDict
 
+from app.core.config import config
+
 WORKER_UID = 1001
 WORKER_GID = 1001
 
@@ -42,6 +44,19 @@ WORKER_BASE_ENV: Dict[str, str] = {
     "USER": "worker",
     "LOGNAME": "worker",
 }
+
+# uv-Index-Variablen, die FORWARD_UV_INDEX_ENV an Worker weiterreicht. Bewusst eine
+# Allowlist statt "UV_*": Pfade wie UV_CACHE_DIR gelten nur im Orchestrator.
+# UV_INDEX_STRATEGY gehört dazu, weil der Worker sonst Versionen aus dem Lock-File
+# ablehnt, die das Pre-Heating mit einer anderen Strategie gefunden hat.
+_UV_INDEX_ENV_NAMES = frozenset({
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "UV_INDEX_STRATEGY",
+})
+_UV_INDEX_CREDENTIAL_PATTERN = re.compile(r"^UV_INDEX_[A-Z0-9_]+_(?:USERNAME|PASSWORD)$")
 
 
 class WorkerSecuritySpec(TypedDict):
@@ -89,9 +104,28 @@ def resolve_shared_pipelines_dir(pipelines_dir: Path) -> Optional[Path]:
     return resolved_shared
 
 
+def forwarded_uv_index_env() -> Dict[str, str]:
+    """
+    Index-Konfiguration des Orchestrators für Worker; leer ohne FORWARD_UV_INDEX_ENV.
+
+    Leere Werte entfallen, damit ein "UV_INDEX=" in der .env nicht als gesetzter
+    Index im Container ankommt.
+    """
+    if not config.FORWARD_UV_INDEX_ENV:
+        return {}
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if value
+        and (name in _UV_INDEX_ENV_NAMES or _UV_INDEX_CREDENTIAL_PATTERN.match(name))
+    }
+
+
 def worker_base_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Basis-Env für Worker; Werte aus ``extra`` (Pipeline, Secrets) haben Vorrang."""
     env = {
         **WORKER_BASE_ENV,
+        **forwarded_uv_index_env(),
         "FASTFLOW_ROUTE_FILE": WORKER_ROUTE_FILE,
     }
     if extra:

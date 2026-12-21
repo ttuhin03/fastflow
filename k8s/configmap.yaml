@@ -44,6 +44,10 @@ data:
   WORKER_BASE_IMAGE: "fastflow-worker:latest"
   DEFAULT_PYTHON_VERSION: "3.11"
   # UV_PRE_HEAT: "true"
+  # Privater Paket-Index, auch für Worker. Zugangsdaten (UV_INDEX_INTERNAL_USERNAME /
+  # UV_INDEX_INTERNAL_PASSWORD) gehören in secrets.yaml, nicht hierher.
+  # FORWARD_UV_INDEX_ENV: "true"
+  # UV_INDEX: "internal=https://pypi.example.com/simple"
 
   # Concurrency & Timeouts
   MAX_CONCURRENT_RUNS: "10"
