@@ -52,6 +52,7 @@ from app.resilience import circuit_docker, CircuitBreakerOpenError
 from app.models import Pipeline, PipelineDailyStat, PipelineRun, RunStatus
 from app.services.pipeline_discovery import DiscoveredPipeline, get_pipeline
 from app.services.downstream_triggers import get_downstream_pipelines_to_trigger
+from app.services.run_env import secret_env_keys
 from app.resilience.retry_strategy import wait_for_retry
 from app.core.database import get_session
 from app.git_sync.sync import get_current_git_info
@@ -469,7 +470,8 @@ async def run_pipeline(
     parameters: Optional[Dict[str, str]] = None,
     session: Optional[Session] = None,
     triggered_by: str = "manual",
-    run_config_id: Optional[str] = None
+    run_config_id: Optional[str] = None,
+    inherited_secret_keys: Optional[List[str]] = None,
 ) -> PipelineRun:
     """
     Startet eine Pipeline mit optionalen Environment-Variablen und Parametern.
@@ -481,6 +483,8 @@ async def run_pipeline(
         session: SQLModel Session (optional, wird intern erstellt wenn nicht vorhanden)
         triggered_by: Trigger-Quelle ("manual", "webhook", oder "scheduler", Standard: "manual")
         run_config_id: Optionale Run-Konfiguration aus pipeline.json schedules (z.B. prod, staging)
+        inherited_secret_keys: Bei Retries die Secret-Keys des Vorgänger-Runs, dessen
+            entschlüsselte Werte in env_vars stecken
     
     Returns:
         PipelineRun: Der erstellte PipelineRun-Datensatz mit Status PENDING
@@ -560,7 +564,7 @@ async def run_pipeline(
         # Secrets aus Datenbank abrufen - nur die Keys, die diese Pipeline in pipeline.json
         # (Feld "secrets") explizit als benoetigt deklariert hat (Least-Privilege; verhindert,
         # dass jede Pipeline standardmäßig Zugriff auf die Secrets aller anderen Pipelines erhält).
-        from app.services.secrets import get_secrets_by_keys, decrypt
+        from app.services.secrets import get_parameter_keys, get_secrets_by_keys, decrypt
         allowed_secret_keys = list(getattr(pipeline.metadata, "secrets", None) or [])
         all_secrets = get_secrets_by_keys(session, allowed_secret_keys)
         
@@ -603,6 +607,14 @@ async def run_pipeline(
         # 6. UI-spezifische Env-Vars und Parameter (haben Vorrang bei Duplikaten)
         merged_env_vars.update(env_vars)
         merged_env_vars.update(parameters)
+
+        # Herkunft festhalten, solange sie noch bekannt ist: Im flachen Dict sind
+        # Secrets nicht mehr von default_env zu unterscheiden. Ein überschriebener
+        # Secret-Key bleibt Secret.
+        secret_keys = set(getattr(pipeline.metadata, "encrypted_env", None) or {})
+        secret_keys.update((schedule_config or {}).get("encrypted_env") or {})
+        secret_keys.update(set(all_secrets) - get_parameter_keys(session, list(all_secrets)))
+        secret_keys.update(inherited_secret_keys or [])
         
         # Git-HEAD im Pipeline-Repo auslesen (für Reproduzierbarkeit)
         git_sha, git_branch, git_commit_message = await asyncio.to_thread(
@@ -616,6 +628,7 @@ async def run_pipeline(
             status=RunStatus.PENDING,
             log_file=str(config.LOGS_DIR / f"{name}_{datetime.now(timezone.utc).isoformat()}.log"),
             env_vars=merged_env_vars,
+            secret_env_keys=sorted(secret_keys & merged_env_vars.keys()),
             parameters=parameters,
             triggered_by=triggered_by,
             run_config_id=run_config_id,
@@ -1095,7 +1108,8 @@ async def _run_container_task(
                             parameters=None,  # Parameter werden nicht retry'd
                             session=session,
                             triggered_by=f"{run.triggered_by}_retry",
-                            run_config_id=run.run_config_id
+                            run_config_id=run.run_config_id,
+                            inherited_secret_keys=secret_env_keys(run),
                         )
                         return  # Originaler Run bleibt als FAILED, neuer Run wird gestartet
             
@@ -1210,7 +1224,8 @@ async def _run_container_task(
                             parameters=None,
                             session=session,
                             triggered_by=f"{run.triggered_by}_retry",
-                            run_config_id=run.run_config_id
+                            run_config_id=run.run_config_id,
+                            inherited_secret_keys=secret_env_keys(run),
                         )
                         return
             

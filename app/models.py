@@ -12,15 +12,15 @@ Dieses Modul definiert alle SQLModel-Models für die Datenbank:
 
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from uuid import UUID, uuid4
 
 from sqlalchemy import Enum as SAEnum, Index, Text
-from sqlalchemy.ext.mutable import MutableDict
+from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlmodel import SQLModel, Field, JSON, Column
 
 # Jede JSON-Spalte in diesem Modul wird als MutableDict.as_mutable(JSON)
-# deklariert, nie als nacktes Column(JSON).
+# deklariert (Listen als MutableList), nie als nacktes Column(JSON).
 #
 # Grund: Bei einer nackten JSON-Spalte sieht SQLAlchemy ein In-Place-Schreiben
 # (d["k"] = v) nicht, nimmt die Spalte nicht ins UPDATE auf und verwirft den Wert
@@ -176,6 +176,11 @@ class PipelineRun(SQLModel, table=True):
         default_factory=dict,
         sa_column=Column(MutableDict.as_mutable(JSON)),
         description="Environment-Variablen (Secrets + Parameter)"
+    )
+    secret_env_keys: Optional[List[str]] = Field(
+        default=None,
+        sa_column=Column(MutableList.as_mutable(JSON(none_as_null=True)), nullable=True),
+        description="Keys aus env_vars, deren Werte Secrets sind (None = unbekannt, alles maskieren)"
     )
     # MutableDict siehe Hinweis bei den Imports.
     parameters: Dict[str, str] = Field(

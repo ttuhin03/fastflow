@@ -109,7 +109,7 @@ def test_secrets_stay_masked_next_to_the_error_metadata(
     """
     Die Fehler-Metadaten liegen in derselben Spalte wie die Secrets.
 
-    _mask_env_vars gibt nur _fastflow_*-Schlüssel im Klartext heraus; dass der
+    masked_env_vars lässt _fastflow_*-Schlüssel im Klartext durch; dass der
     Fix daran nichts verschiebt, gehört mitgeprüft.
     """
     run = _failed_run(test_session, tmp_path / "run.log", env_vars={"SMTP_PASSWORD": "geheim"})

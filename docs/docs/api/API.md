@@ -251,6 +251,8 @@ Returns details of a run.
 }
 ```
 
+Values in `env_vars` are replaced with `"***"` if they are secrets: keys from `encrypted_env`, declared secrets from the secret store, and retries of runs that contained them. Other values, such as `default_env` and variables passed when starting the run, are returned as they are, unless the key name suggests a secret (e.g. `*_PASSWORD`, `*_TOKEN`, `*_KEY`) or the value is a URL with credentials. For runs created before secrets were tracked, all values are masked.
+
 ### `POST /api/runs/{run_id}/cancel`
 
 Cancels a running run.
