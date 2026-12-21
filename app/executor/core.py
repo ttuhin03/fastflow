@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional, List, Any, AsyncGenerator, Tuple
@@ -897,8 +898,12 @@ async def _run_container_task(
         # Laut IMPLEMENTATION_PLAN sollen Logs während des gesamten Container-Laufs gestreamt werden
         logger.debug(f"Starte Log-Streaming für Run {run_id}")
         first_log_event = asyncio.Event()
+        log_cursor = _LogCursor()
         log_task = asyncio.create_task(
-            _stream_logs(container, log_file_path, log_queue, run_id, first_log_event)
+            _stream_logs(
+                container, log_file_path, log_queue, run_id, first_log_event,
+                cursor=log_cursor,
+            )
         )
         
         logger.debug(f"Starte Metrics-Monitoring für Run {run_id}")
@@ -959,7 +964,8 @@ async def _run_container_task(
         # Streaming beenden und die letzten Logzeilen retten, bevor der
         # Container entfernt wird
         await _finalize_run_streams(
-            log_task, metrics_task, container, log_file_path, run_id
+            log_task, metrics_task, container, log_file_path, run_id,
+            log_cursor=log_cursor,
         )
         
         # Exit-Code extrahieren
@@ -1353,69 +1359,80 @@ async def _stop_stream_task(
         logger.debug("%s für Run %s endete mit Fehler: %s", description, run_id, exc)
 
 
+def _render_recovered_lines(raw_logs: bytes, cursor: "_LogCursor") -> List[str]:
+    """
+    Bereitet nachgelesene Docker-Zeilen (``timestamps=True``) wie ``_stream_logs`` auf.
+
+    Zeilen, die der Cursor schon gesehen hat, fallen weg; der Rest bekommt
+    dasselbe Format wie im Stream (Zeitstempel-Präfix, ohne
+    ``SETUP_READY_MARKER``, Zellen-Protokoll als lesbare Zeile).
+    """
+    cursor.rewind()
+    rendered: List[str] = []
+    for raw_part in raw_logs.split(b"\n"):
+        decoded = raw_part.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not decoded:
+            continue
+        ts_token, ts_sec, payload = _split_docker_timestamp(decoded)
+        if not cursor.admit(ts_token, ts_sec, payload):
+            continue
+        text = _readable_log_text(_unwrap_docker_json(payload))
+        if text is not None:
+            rendered.append(_with_log_timestamp(text))
+    return rendered
+
+
 async def _recover_remaining_logs(
     container: docker.models.containers.Container,
     log_file_path: Path,
     run_id: UUID,
+    cursor: Optional["_LogCursor"] = None,
 ) -> None:
     """
     Holt Logzeilen nach, die der Stream nicht mehr geliefert hat.
 
-    Der Log-Stream endet mit dem Container, wobei die letzten Zeilen verloren
-    gehen können. ``container.logs(tail=…)`` liest sie aus dem Docker-Log-Puffer
-    nach — aber nur, solange der Container noch existiert.
+    Der Log-Stream endet mit dem Container, wird aber nach dem Container-Ende
+    abgebrochen, falls er bis dahin nicht fertig ist — dann können die letzten
+    Zeilen fehlen. ``container.logs()`` liest sie aus dem Docker-Log-Puffer
+    nach, aber nur, solange der Container noch existiert.
+
+    Nachgelesen wird ab dem Cursor des Streams (``since=<letzte Sekunde>``),
+    und was der Stream schon geschrieben hat, wird übersprungen. Hat der
+    Stream sein Ende regulär erreicht oder wurde er wegen ``LOG_MAX_SIZE_MB``
+    gekappt, gibt es nichts nachzuholen.
 
     Args:
         container: Docker-Container-Objekt (noch nicht entfernt)
         log_file_path: Pfad zur Logdatei des Runs
         run_id: Run-ID (für Logging)
+        cursor: Cursor des Log-Streams; ohne ihn wird alles Nachgelesene angehängt
     """
+    cursor = cursor if cursor is not None else _LogCursor()
+    if cursor.complete or cursor.capped:
+        return
     try:
         import aiofiles
+
+        log_kwargs: Dict[str, Any] = {"stdout": True, "stderr": True, "timestamps": True}
+        if cursor.last_ts_sec is not None:
+            log_kwargs["since"] = cursor.last_ts_sec
+        else:
+            log_kwargs["tail"] = 1000
         remaining_logs_bytes = await control_pool.run(
-            lambda: container.logs(stdout=True, stderr=True, tail=1000)
+            lambda: container.logs(**log_kwargs)
         )
         if not remaining_logs_bytes:
             return
 
-        # Prüfe ob Log-Datei bereits Logs enthält
-        log_file_size = log_file_path.stat().st_size if log_file_path.exists() else 0
-
-        # Dekodiere Logs
-        remaining_logs = remaining_logs_bytes.decode("utf-8", errors="replace")
-
-        # Verarbeite JSON-Log-Format (falls verwendet)
-        log_lines = []
-        for line in remaining_logs.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
-            # Docker JSON-Log-Format verarbeiten
-            if line.startswith("{"):
-                try:
-                    log_json = json.loads(line)
-                    log_lines.append(log_json.get("log", line).rstrip())
-                except (json.JSONDecodeError, AttributeError):
-                    log_lines.append(line)
-            else:
-                log_lines.append(line)
-
-        # Nur hinzufügen wenn Log-Datei leer oder klein ist
-        if log_file_size < 100:  # Datei ist leer oder fast leer
-            async with aiofiles.open(log_file_path, "w", encoding="utf-8") as f:
-                await f.write("\n".join(log_lines))
-                await f.flush()
-        else:
-            # Datei hat bereits Inhalte, prüfe ob neue Logs hinzugefügt werden müssen
-            async with aiofiles.open(log_file_path, "r", encoding="utf-8") as f:
-                existing_content = await f.read()
-
-            # Füge nur neue Logs hinzu
-            new_logs_text = "\n".join(log_lines)
-            if new_logs_text and new_logs_text not in existing_content:
-                async with aiofiles.open(log_file_path, "a", encoding="utf-8") as f:
-                    await f.write("\n" + new_logs_text)
-                    await f.flush()
+        new_lines = _render_recovered_lines(remaining_logs_bytes, cursor)
+        if not new_lines:
+            return
+        async with aiofiles.open(log_file_path, "a", encoding="utf-8") as f:
+            await f.write("".join(line + "\n" for line in new_lines))
+            await f.flush()
+        logger.debug(
+            "%d Logzeilen für Run %s nach Stream-Ende nachgelesen", len(new_lines), run_id
+        )
     except Exception as e:
         logger.debug(f"Fehler beim Lesen verbleibender Logs für Run {run_id}: {e}")
 
@@ -1426,6 +1443,7 @@ async def _finalize_run_streams(
     container: Optional[docker.models.containers.Container],
     log_file_path: Path,
     run_id: UUID,
+    log_cursor: Optional["_LogCursor"] = None,
 ) -> None:
     """
     Beendet Log- und Metrics-Streaming eines Runs und rettet die letzten Zeilen.
@@ -1435,7 +1453,8 @@ async def _finalize_run_streams(
 
     1. kurz warten, damit der Stream die letzten Zeilen noch schreibt,
     2. Log-Task abbrechen und begrenzt auf sein Ende warten,
-    3. ``container.logs(tail=…)`` nachlesen, solange der Container existiert,
+    3. fehlende Zeilen ab dem Stream-Cursor nachlesen, solange der Container
+       existiert (entfällt, wenn der Stream sein Ende regulär erreicht hat),
     4. Metrics-Task abbrechen.
 
     Erst danach darf der Container entfernt werden.
@@ -1446,13 +1465,14 @@ async def _finalize_run_streams(
         container: Docker-Container-Objekt; None überspringt das Nachlesen
         log_file_path: Pfad zur Logdatei des Runs
         run_id: Run-ID (für Logging)
+        log_cursor: Cursor, den ``_stream_logs`` fortschreibt; dedupliziert das Nachlesen
     """
     await asyncio.sleep(STREAM_FLUSH_GRACE_SECONDS)
     await _stop_stream_task(
         log_task, run_id, "Log-Streaming", LOG_TASK_SHUTDOWN_TIMEOUT_SECONDS
     )
     if container is not None:
-        await _recover_remaining_logs(container, log_file_path, run_id)
+        await _recover_remaining_logs(container, log_file_path, run_id, log_cursor)
     await _stop_stream_task(
         metrics_task, run_id, "Metrics-Monitoring", METRICS_TASK_SHUTDOWN_TIMEOUT_SECONDS
     )
@@ -1723,12 +1743,93 @@ def _split_docker_timestamp(raw_line: str) -> Tuple[Optional[str], Optional[int]
     return ts_token, ts_sec, rest if sep else ""
 
 
+@dataclass
+class _LogCursor:
+    """
+    Lesestand eines Log-Streams anhand von Dockers Zeitstempeln.
+
+    ``since`` hat bei Docker nur Sekundenauflösung: wer ab ``last_ts_sec`` neu
+    liest, bekommt die Zeilen dieser Sekunde noch einmal. ``seen_at_last_sec``
+    zählt, wie oft jede (Zeitstempel, Inhalt)-Kombination dort schon kam, damit
+    genau diese Vorkommen übersprungen werden — auch identische Zeilen.
+
+    Geteilt zwischen ``_stream_logs`` (Reconnect, Drain) und
+    ``_recover_remaining_logs`` (Nachlesen nach Abbruch des Streams).
+    """
+
+    last_ts_sec: Optional[int] = None
+    seen_at_last_sec: Counter = field(default_factory=Counter)
+    pending_skip: Counter = field(default_factory=Counter)
+    # Stream hat sein Ende regulär erreicht (EOF bzw. abschließender Drain)
+    complete: bool = False
+    # Stream wurde wegen LOG_MAX_SIZE_MB absichtlich gekappt
+    capped: bool = False
+
+    def admit(self, ts_token: Optional[str], ts_sec: Optional[int], payload: str) -> bool:
+        """True, wenn die Zeile neu ist; schreibt den Lesestand fort."""
+        if ts_sec is None or ts_token is None:
+            return True
+        if self.last_ts_sec is not None and ts_sec < self.last_ts_sec:
+            return False
+        key = (ts_token, payload)
+        if ts_sec == self.last_ts_sec:
+            if self.pending_skip[key] > 0:
+                self.pending_skip[key] -= 1
+                return False
+            self.seen_at_last_sec[key] += 1
+        else:
+            self.last_ts_sec = ts_sec
+            self.seen_at_last_sec = Counter({key: 1})
+            self.pending_skip.clear()
+        return True
+
+    def rewind(self) -> Optional[int]:
+        """Vor erneutem Lesen ab ``last_ts_sec``: schon Gesehenes überspringen."""
+        self.pending_skip = Counter(self.seen_at_last_sec)
+        return self.last_ts_sec
+
+
+def _unwrap_docker_json(payload: str) -> str:
+    """Packt Dockers JSON-Log-Format (``{"log": "...", ...}``) aus, falls verwendet."""
+    log_line = payload.rstrip()
+    if log_line.startswith("{"):
+        try:
+            return json.loads(log_line).get("log", log_line).rstrip()
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    return log_line
+
+
+def _is_cell_protocol(log_line: str) -> bool:
+    return (
+        log_line.startswith(PREFIX_CELL_START)
+        or log_line.startswith(PREFIX_CELL_END)
+        or log_line.startswith(PREFIX_CELL_OUTPUT)
+    )
+
+
+def _readable_log_text(log_line: str) -> Optional[str]:
+    """Text für Logdatei/SSE, oder None, wenn die Zeile dort nicht erscheint."""
+    if not log_line or log_line.strip() == SETUP_READY_MARKER:
+        return None
+    if _is_cell_protocol(log_line):
+        return _cell_line_to_readable_log(log_line)
+    return log_line
+
+
+def _with_log_timestamp(text: str) -> str:
+    """Präfix der Logdatei: ``[YYYY-MM-DD HH:MM:SS.mmm]`` in UTC."""
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return f"[{timestamp}] {text}"
+
+
 async def _stream_logs(
     container: docker.models.containers.Container,
     log_file_path: Path,
     log_queue: asyncio.Queue,
     run_id: UUID,
-    first_log_event: Optional[asyncio.Event] = None
+    first_log_event: Optional[asyncio.Event] = None,
+    cursor: Optional[_LogCursor] = None,
 ) -> None:
     """
     Streamt Logs aus Container und schreibt sie in Datei und Queue.
@@ -1743,8 +1844,13 @@ async def _stream_logs(
         log_queue: Queue für SSE-Streaming
         run_id: Run-ID
         first_log_event: Optional; wird gesetzt wenn SETUP_READY_MARKER erscheint (für setup_duration)
+        cursor: Optional; Lesestand, den ``_recover_remaining_logs`` nach einem
+            Abbruch zum duplikatfreien Nachlesen braucht
     """
     import aiofiles
+
+    if cursor is None:
+        cursor = _LogCursor()
 
     # Zellen-Logs gebündelt schreiben statt pro Zeile (siehe app.executor.cell_logs).
     cell_buffer = CellLogBuffer(run_id)
@@ -1772,17 +1878,13 @@ async def _stream_logs(
             first_log_received = False
             should_break = False
 
-            # Cursor für verlust- und duplikatfreies Reconnect via Docker-Timestamps
-            last_ts_sec: Optional[int] = None
-            seen_at_last_sec: Counter[Tuple[str, str]] = Counter()
-            pending_skip: Counter[Tuple[str, str]] = Counter()
+            # Reconnect setzt verlust- und duplikatfrei am Cursor wieder auf
             reconnect_since: Optional[int] = None
             rapid_failures = 0
 
             async def _process_line(raw_bytes: bytes) -> None:
                 nonlocal line_count, last_size_check, last_flush
                 nonlocal first_log_received, should_break
-                nonlocal last_ts_sec, seen_at_last_sec, pending_skip
 
                 try:
                     decoded = raw_bytes.decode("utf-8").rstrip("\r\n")
@@ -1790,30 +1892,10 @@ async def _stream_logs(
                     decoded = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
 
                 ts_token, ts_sec, payload = _split_docker_timestamp(decoded)
-                if ts_sec is not None and ts_token is not None:
-                    if last_ts_sec is not None and ts_sec < last_ts_sec:
-                        return
-                    key = (ts_token, payload)
-                    if ts_sec == last_ts_sec:
-                        if pending_skip[key] > 0:
-                            pending_skip[key] -= 1
-                            return
-                        seen_at_last_sec[key] += 1
-                    else:
-                        last_ts_sec = ts_sec
-                        seen_at_last_sec = Counter({key: 1})
-                        pending_skip.clear()
+                if not cursor.admit(ts_token, ts_sec, payload):
+                    return
 
-                log_line = payload.rstrip()
-
-                # Docker JSON-Log-Format verarbeiten (falls verwendet)
-                if log_line.startswith("{"):
-                    try:
-                        log_json = json.loads(log_line)
-                        log_line = log_json.get("log", log_line).rstrip()
-                    except (json.JSONDecodeError, AttributeError):
-                        pass
-
+                log_line = _unwrap_docker_json(payload)
                 if not log_line:
                     return
 
@@ -1823,25 +1905,17 @@ async def _stream_logs(
                         first_log_event.set()
                     return
 
-                is_cell_protocol = (
-                    log_line.startswith(PREFIX_CELL_START)
-                    or log_line.startswith(PREFIX_CELL_END)
-                    or log_line.startswith(PREFIX_CELL_OUTPUT)
-                )
-                if is_cell_protocol:
+                if _is_cell_protocol(log_line):
                     await cell_buffer.handle_line(log_line)
-                    line_to_write = _cell_line_to_readable_log(log_line)
-                    if line_to_write is None:
-                        return
-                else:
-                    line_to_write = log_line
+                line_to_write = _readable_log_text(log_line)
+                if line_to_write is None:
+                    return
 
                 if not first_log_received:
                     logger.info(f"Erste Log-Zeile für Run {run_id} empfangen: {line_to_write[:100]}")
                     first_log_received = True
 
-                timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                log_line_with_timestamp = f"[{timestamp}] {line_to_write}"
+                log_line_with_timestamp = _with_log_timestamp(line_to_write)
 
                 # In Datei schreiben (asynchron). Geflusht wird zeitgetaktet,
                 # nicht pro Zeile — siehe LOG_FILE_FLUSH_INTERVAL_SECONDS.
@@ -1874,6 +1948,7 @@ async def _stream_logs(
                                 f"LOG_MAX_SIZE_MB ({config.LOG_MAX_SIZE_MB} MB): {file_size_mb:.2f} MB"
                             )
                             should_break = True
+                            cursor.capped = True
 
             while not should_break:
                 stream_started = time.monotonic()
@@ -1923,6 +1998,7 @@ async def _stream_logs(
                     # Reguläres EOF (Container beendet): verbleibenden Buffer verarbeiten
                     if line_buffer:
                         await _process_line(line_buffer)
+                    cursor.complete = True
                     break
 
                 # Stream wurde durch Fehler unterbrochen (z. B. HAProxy 10m-Idle-Timeout):
@@ -1959,8 +2035,7 @@ async def _stream_logs(
                     await asyncio.sleep(
                         PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
                     )
-                    reconnect_since = last_ts_sec
-                    pending_skip = Counter(seen_at_last_sec)
+                    reconnect_since = cursor.rewind()
                     continue
 
                 status = getattr(container, "status", None)
@@ -1976,8 +2051,7 @@ async def _stream_logs(
                         await asyncio.sleep(
                             PROXY_STREAM_BACKOFF_BASE_SECONDS * (2 ** (rapid_failures - 1))
                         )
-                    reconnect_since = last_ts_sec
-                    pending_skip = Counter(seen_at_last_sec)
+                    reconnect_since = cursor.rewind()
                     continue
 
                 # Container hat sich zwischen Disconnect und Reload beendet:
@@ -1990,18 +2064,19 @@ async def _stream_logs(
                         "stderr": True,
                         "timestamps": True,
                     }
-                    if last_ts_sec is not None:
-                        drain_kwargs["since"] = last_ts_sec
+                    if cursor.last_ts_sec is not None:
+                        drain_kwargs["since"] = cursor.last_ts_sec
                     drain_bytes = await control_pool.run(
                         lambda kw=drain_kwargs: container.logs(**kw)
                     )
                     if drain_bytes:
-                        pending_skip = Counter(seen_at_last_sec)
+                        cursor.rewind()
                         for raw_part in drain_bytes.split(b"\n"):
                             if should_break:
                                 break
                             if raw_part:
                                 await _process_line(raw_part)
+                    cursor.complete = not should_break
                 except Exception as drain_err:
                     logger.debug(
                         "Abschließendes Log-Nachlesen nach Stream-Abbruch fehlgeschlagen für Run %s: %s",
@@ -2720,8 +2795,9 @@ async def _re_attach_container(
         
         # Log-Streaming und Metrics-Monitoring wieder aufnehmen
         env_vars = run.env_vars or {}
+        log_cursor = _LogCursor()
         log_task = asyncio.create_task(
-            _stream_logs(container, log_file_path, log_queue, run_id)
+            _stream_logs(container, log_file_path, log_queue, run_id, cursor=log_cursor)
         )
         
         cpu_soft_limit = getattr(pipeline.metadata, "cpu_soft_limit", None)
@@ -2753,7 +2829,8 @@ async def _re_attach_container(
         # Nachlesen der letzten Logzeilen. Ohne das schneidet das Entfernen des
         # Containers weiter unten die Logdatei ab.
         await _finalize_run_streams(
-            log_task, metrics_task, container, log_file_path, run_id
+            log_task, metrics_task, container, log_file_path, run_id,
+            log_cursor=log_cursor,
         )
         
         # Exit-Code extrahieren

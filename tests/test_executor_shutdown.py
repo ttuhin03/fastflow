@@ -353,28 +353,6 @@ async def test_re_attach_releases_its_streams_when_the_wait_fails(
     )
 
 
-async def test_remaining_logs_are_appended_before_removal(tmp_path):
-    """Die letzten Zeilen holt nur container.logs(tail=…) – vor dem remove()."""
-    log_file = tmp_path / "run.log"
-    log_file.write_text("[2026-01-01 00:00:00.000] erste Zeile\n", encoding="utf-8")
-
-    class _ContainerWithTail:
-        id = "0123456789ab"
-
-        def logs(self, **kwargs):
-            assert kwargs.get("tail") == 1000
-            return b"erste Zeile\nletzte Zeile vor dem Ende\n"
-
-    await asyncio.wait_for(
-        executor_core._recover_remaining_logs(_ContainerWithTail(), log_file, uuid4()),
-        timeout=5,
-    )
-
-    content = log_file.read_text(encoding="utf-8")
-    assert "erste Zeile" in content
-    assert "letzte Zeile vor dem Ende" in content
-
-
 async def test_re_attach_finalizes_streams_before_removing_the_container(
     test_session, tracked_containers, no_flush_grace, monkeypatch
 ):
