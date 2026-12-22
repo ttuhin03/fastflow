@@ -66,6 +66,7 @@ Repository URL and authentication (PAT or deploy key) can be set **either** via 
 | `AUTO_SYNC_INTERVAL` | *Empty* | Interval in seconds for automatic sync. |
 | `UV_PRE_HEAT` | `true` | Whether dependencies should be preinstalled ("preheated") automatically during sync. |
 | `UV_ALLOW_SOURCE_BUILDS` | `false` | Whether preheating may build source distributions (sdists) inside the orchestrator. **Keep this off.** See the warning below. |
+| `FORWARD_UV_INDEX_ENV` | `false` | Whether worker containers receive the orchestrator's `uv` index settings, including credentials. See [Private package index](#private-package-index). |
 
 :::danger[UV_ALLOW_SOURCE_BUILDS]
 Preheating runs in the **orchestrator process**, not in the isolated worker container, and it processes the `requirements.txt` of your pipeline repository. Building an sdist executes that package's `setup.py` / PEP 517 build backend — so with `UV_ALLOW_SOURCE_BUILDS=true`, a single commit to the pipeline repository is enough to run arbitrary code with access to `ENCRYPTION_KEY`, `JWT_SECRET_KEY`, every stored secret and the Docker socket proxy.
@@ -78,6 +79,25 @@ Only enable this if commits to the pipeline repository are as trusted as commits
 Independently of this setting, preheating only reads files belonging to the pipeline itself. A pipeline is skipped if its `requirements.txt` or `requirements.txt.lock` is a symlink, or if an include directive (`-r`, `-c`, followed transitively) points outside its own directory. Both would otherwise let a repository make `uv` read orchestrator files — `uv` quotes the first unparsable line of whatever it reads into its error message, and that message ends up in the sync log and the UI. Splitting requirements across several files **inside** the pipeline directory keeps working.
 
 **Deploy Key (SSH):** For an SSH URL (e.g. `git@github.com:org/repo.git`), a private SSH key must be configured. Create the deploy key in the repository under *Settings → Deploy keys*; enter the **private** key here or in the Sync UI. **Semi-automatic:** In the Sync UI, a deploy key can be generated on the server for SSH—only add the displayed public key on GitHub (Deploy keys). Only one method (PAT or deploy key) is ever used—depending on the chosen URL. When switching methods (e.g. from HTTPS to SSH), clear the pipelines directory in the UI and run sync again.
+
+### Private package index
+
+Configure a private index (Gemfury, Artifactory, GitLab, CodeArtifact, ...) once, in the orchestrator's environment:
+
+```bash
+FORWARD_UV_INDEX_ENV=true
+UV_INDEX=internal=https://pypi.example.com/simple
+UV_INDEX_INTERNAL_USERNAME=reader
+UV_INDEX_INTERNAL_PASSWORD=...
+```
+
+Preheating always uses these variables. Worker containers resolve the lock file against the index again, so they need them too; `FORWARD_UV_INDEX_ENV=true` passes them on to every Docker and Kubernetes worker. Without it, each pipeline that needs the index has to repeat the settings in its `pipeline.json` (`default_env` / `encrypted_env`).
+
+Forwarded variables: `UV_INDEX`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_INDEX_STRATEGY`, `UV_INDEX_<NAME>_USERNAME` and `UV_INDEX_<NAME>_PASSWORD`. Nothing else from the orchestrator's environment is passed on. A variable that a pipeline or secret sets itself takes precedence over the forwarded value.
+
+:::warning
+With this setting, the code of **every** pipeline can read the index credentials. Use a read-only token. If only some pipelines may have access, leave the setting off and use `encrypted_env` in those pipelines instead.
+:::
 
 ## Logs & Retention
 
